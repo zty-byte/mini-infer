@@ -75,7 +75,7 @@ def main():
         print(tok_t.decode(res.token_ids, skip_special_tokens=True))
         print("\n=== Speculative Stats ===")
         print(
-            f"TTFT={res.ttft_ms:.1f} ms | Decode={res.decode_tps:.1f} tok/s ({res.tpot_ms:.2f} ms/tok) | "
+            f"TTFT={res.ttft_ms:.1f} ms | Decode={f'{res.decode_tps:.1f} tok/s ({res.tpot_ms:.2f} ms/tok)' if res.decode_tps is not None else 'N/A (prefill-only)'} | "
             f"avg_K={res.avg_gamma:.2f} | alpha={res.acceptance_rate*100:.1f}% | "
             f"tok/round={res.mean_tokens_per_round:.2f} | Peak VRAM={res.peak_vram_mib:.1f} MiB"
         )
@@ -98,7 +98,7 @@ def main():
         print(tok_t.decode(res.token_ids, skip_special_tokens=True))
         print("\n=== Engine Stats ===")
         print(
-            f"TTFT={res.ttft_ms:.1f} ms | Decode={res.decode_tps:.1f} tok/s ({res.tpot_ms:.2f} ms/tok) | "
+            f"TTFT={res.ttft_ms:.1f} ms | Decode={f'{res.decode_tps:.1f} tok/s ({res.tpot_ms:.2f} ms/tok)' if res.decode_tps is not None else 'N/A (prefill-only)'} | "
             f"Peak VRAM={res.peak_vram_mib:.1f} MiB"
         )
 

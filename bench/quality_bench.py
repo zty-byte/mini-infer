@@ -1,8 +1,8 @@
-"""Stage 4 量化精度综合评测：
-覆盖 4 大领域语料（英文技术、中文技术、Python 代码、数学推理 GSM8K 风格），
-评测各量化模式的 Per-Domain PPL、平均 PPL、Token 级 KL 散度 KL(P_bf16 || P_quant) 与 Top-1/Top-5 吻合率。
+"""Stage 4 (v0.2.1) 快速多域量化精度回归套件（Fast Multi-Domain Regression）：
+覆盖 4 段代表性语料（英文技术、中文技术、Python 代码、数学推理），严格按 token 加权
+计算整体语料困惑度 corpus_ppl = exp(sum(NLL) / sum(N_tokens))，并报告 Token 级 KL 散度、
+Top-1 吻合率与 cand_top1_in_ref_top5 命中率。
 """
-import argparse
 import gc
 import json
 import math
@@ -72,53 +72,58 @@ class QualityRow:
     model: str
     mode: str
     weight_mib: float
+    total_tokens: int
     ppl_en: float
     ppl_zh: float
     ppl_code: float
     ppl_math: float
-    ppl_mean: float
+    corpus_ppl: float              # 严格按 token 加权: exp(sum(NLL) / sum(N))
     kl_vs_ref: float
     top1_agree_pct: float
-    top5_agree_pct: float
+    cand_top1_in_ref_top5_pct: float
 
 
 @torch.inference_mode()
-def eval_model_logits(model, tokenizer) -> tuple[dict[str, float], dict[str, torch.Tensor]]:
+def eval_model_logits(model, tokenizer):
     ppls: dict[str, float] = {}
     logits_map: dict[str, torch.Tensor] = {}
+    total_nll = 0.0
+    total_tokens = 0
     for domain, text in CORPUS.items():
         ids = tokenizer(text, return_tensors="pt").input_ids.to("cuda")
         logits = model(input_ids=ids, use_cache=False).logits[:, :-1, :].float()
         targets = ids[:, 1:]
-        loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
-        ppls[domain] = math.exp(loss.item())
-        logits_map[domain] = logits[0].cpu()  # (T-1, V) 放 CPU 省显存
-    return ppls, logits_map
+        n_tok = targets.numel()
+        nll_sum = F.cross_entropy(
+            logits.reshape(-1, logits.size(-1)), targets.reshape(-1), reduction="sum"
+        ).item()
+        ppls[domain] = math.exp(nll_sum / n_tok)
+        total_nll += nll_sum
+        total_tokens += n_tok
+        logits_map[domain] = logits[0].cpu()
+    corpus_ppl = math.exp(total_nll / total_tokens)
+    return ppls, corpus_ppl, total_tokens, logits_map
 
 
-def compare_distributions(
-    ref_logits_map: dict[str, torch.Tensor],
-    cand_logits_map: dict[str, torch.Tensor],
-) -> tuple[float, float, float]:
-    kls, top1s, top5s = [], [], []
+def compare_distributions(ref_map, cand_map) -> tuple[float, float, float]:
+    total_kl, total_t1, total_t5, total_n = 0.0, 0.0, 0.0, 0
     for domain in CORPUS:
-        ref = ref_logits_map[domain]
-        cand = cand_logits_map[domain]
+        ref = ref_map[domain]
+        cand = cand_map[domain]
+        n = ref.shape[0]
         log_p = F.log_softmax(ref, dim=-1)
         p = log_p.exp()
         log_q = F.log_softmax(cand, dim=-1)
-        # Token-level KL(P_ref || P_cand)
-        kl = (p * (log_p - log_q)).sum(dim=-1).mean().item()
-        kls.append(kl)
+        total_kl += (p * (log_p - log_q)).sum(dim=-1).sum().item()
 
         ref_top1 = ref.argmax(dim=-1)
         cand_top1 = cand.argmax(dim=-1)
-        top1s.append((ref_top1 == cand_top1).float().mean().item() * 100.0)
+        total_t1 += (ref_top1 == cand_top1).float().sum().item()
 
         ref_top5 = ref.topk(5, dim=-1).indices
-        in_top5 = (ref_top5 == cand_top1.unsqueeze(-1)).any(dim=-1).float().mean().item() * 100.0
-        top5s.append(in_top5)
-    return sum(kls) / len(kls), sum(top1s) / len(top1s), sum(top5s) / len(top5s)
+        total_t5 += (ref_top5 == cand_top1.unsqueeze(-1)).any(dim=-1).float().sum().item()
+        total_n += n
+    return total_kl / total_n, (total_t1 / total_n) * 100.0, (total_t5 / total_n) * 100.0
 
 
 def run_suite(model_path: Path, modes: list[tuple[str, str, str | None]]) -> list[QualityRow]:
@@ -130,32 +135,32 @@ def run_suite(model_path: Path, modes: list[tuple[str, str, str | None]]) -> lis
         gc.collect()
         torch.cuda.empty_cache()
         model, tok, stats = load_model(model_path, quant=quant, quant_lm_head=qlmh, device="cuda")
-        ppls, logits_map = eval_model_logits(model, tok)
+        ppls, corpus_ppl, total_tokens, logits_map = eval_model_logits(model, tok)
         if ref_logits is None:
             ref_logits = logits_map
             kl, t1, t5 = 0.0, 100.0, 100.0
         else:
             kl, t1, t5 = compare_distributions(ref_logits, logits_map)
 
-        mean_ppl = sum(ppls.values()) / len(ppls)
         row = QualityRow(
             model=model_name,
             mode=label,
             weight_mib=round(stats.weight_mib, 1),
+            total_tokens=total_tokens,
             ppl_en=round(ppls["en_tech"], 3),
             ppl_zh=round(ppls["zh_tech"], 3),
             ppl_code=round(ppls["python_code"], 3),
             ppl_math=round(ppls["math_gsm8k"], 3),
-            ppl_mean=round(mean_ppl, 3),
+            corpus_ppl=round(corpus_ppl, 3),
             kl_vs_ref=round(kl, 4),
             top1_agree_pct=round(t1, 1),
-            top5_agree_pct=round(t5, 1),
+            cand_top1_in_ref_top5_pct=round(t5, 1),
         )
         rows.append(row)
         print(
-            f"  [{model_name} | {label:16s}] MeanPPL={row.ppl_mean:6.3f} "
-            f"(EN={row.ppl_en:.2f}, ZH={row.ppl_zh:.2f}, Code={row.ppl_code:.2f}, Math={row.ppl_math:.2f}) | "
-            f"KL={row.kl_vs_ref:.4f} | Top1={row.top1_agree_pct:.1f}% | Top5={row.top5_agree_pct:.1f}%",
+            f"  [{model_name} | {label:16s}] CorpusPPL={row.corpus_ppl:6.3f} (N={total_tokens}) "
+            f"[EN={row.ppl_en:.2f}, ZH={row.ppl_zh:.2f}, Code={row.ppl_code:.2f}, Math={row.ppl_math:.2f}] | "
+            f"KL={row.kl_vs_ref:.4f} | Top1={row.top1_agree_pct:.1f}% | Top1∈RefTop5={row.cand_top1_in_ref_top5_pct:.1f}%",
             flush=True,
         )
         del model
@@ -168,7 +173,7 @@ def main():
     models_root = PROJECT_ROOT / "models"
     all_rows: list[QualityRow] = []
 
-    print("=== Multi-Domain Quantization Quality Suite (PPL + KL Divergence + Top-1/Top-5) ===", flush=True)
+    print("=== Fast Multi-Domain Quantization Quality Regression (Token-Weighted Corpus PPL + KL) ===", flush=True)
     for m_name, modes in [
         ("Qwen2.5-0.5B-Instruct", [("BF16 (ref)", "bf16", None), ("INT8", "int8", None), ("INT4 (BF16 head)", "int4", None)]),
         ("Qwen2.5-3B-Instruct", [("BF16 (ref)", "bf16", None), ("INT8", "int8", None), ("INT4 (BF16 head)", "int4", None)]),
@@ -177,15 +182,6 @@ def main():
         p = models_root / m_name
         if p.exists():
             all_rows.extend(run_suite(p, modes))
-
-    print("\n| 模型 | 精度模式 | 权重 (MiB) | 英文技术 PPL | 中文技术 PPL | Python 代码 PPL | 数学推理 PPL | 均值 PPL | KL 散度 | Top-1 吻合 | Top-5 吻合 |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for r in all_rows:
-        print(
-            f"| {r.model.replace('Qwen2.5-', '').replace('-Instruct', '')} | {r.mode} | {r.weight_mib:.1f} | "
-            f"{r.ppl_en:.2f} | {r.ppl_zh:.2f} | {r.ppl_code:.2f} | {r.ppl_math:.2f} | **{r.ppl_mean:.2f}** | "
-            f"{r.kl_vs_ref:.4f} | {r.top1_agree_pct:.1f}% | {r.top5_agree_pct:.1f}% |"
-        )
 
     out_path = PROJECT_ROOT / "reports" / "quality_bench.json"
     out_path.write_text(json.dumps([asdict(r) for r in all_rows], indent=2, ensure_ascii=False), encoding="utf-8")

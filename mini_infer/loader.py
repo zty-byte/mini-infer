@@ -1,15 +1,11 @@
-"""Zero-OOM 流式 meta-device 权重量化加载器。
+"""Zero-OOM 流式 meta-device 权重量化加载器（v0.2.1：消除静默配置不一致）。
 
-核心设计动机：
-在 7.4 GiB 系统内存 + 8 GiB 显存的笔记本上，常规 `from_pretrained("Qwen2.5-7B")`
-试图先在内存/显存中实例化 14.5 GB BF16 权重，会直接触发 OOM Kill。
-
-流式加载流程：
-1. 在 `torch.device("meta")` 上构建空模型骨架（0 字节内存 / 0 字节显存）；
-2. 通过 `safetensors.safe_open` 按分片逐个张量 mmap 懒读取，每次仅将单个权重张量
-   （最大 ~130 MB）搬至 GPU → 立即量化为 INT4/INT8 → 丢弃原 BF16 权重；
-3. 重新在目标设备上初始化非持久化 buffer（如 RoPE 的 `inv_freq`）并绑定共享词表。
-最终 7B 模型加载峰值内存 < 500 MiB，峰值显存仅 ~4.8–5.3 GiB。
+核心原则：实际执行配置必须与返回给用户的 LoadStats 100% 一致：
+- 当模型使用共享词表 (tie_word_embeddings=True，如 Qwen2.5-0.5B / 3B) 且用户请求
+  quant_lm_head != None 时：
+  * 默认 untie_lm_head=False：直接抛出 ValueError，绝不静默忽略！
+  * 若显式传 untie_lm_head=True：显式解除共享，将 embed_tokens.weight 拷贝并量化为
+    独立的 lm_head 量化层，同时在 LoadStats 中如实记录 is_weight_tied=False。
 """
 import gc
 import json
@@ -30,10 +26,17 @@ from mini_infer.quant.int8 import Int8QuantLinear
 class LoadStats:
     model_path: str
     quant: str
-    quant_lm_head: str | None
+    requested_lm_head_quant: str | None
+    effective_lm_head_quant: str | None
+    is_weight_tied: bool
     load_time_s: float
     weight_mib: float
     num_quant_layers: int
+
+    @property
+    def quant_lm_head(self) -> str | None:
+        """向后兼容别名：始终返回真实生效的 lm_head 量化模式。"""
+        return self.effective_lm_head_quant
 
 
 def model_tensor_bytes(model: nn.Module) -> int:
@@ -51,10 +54,6 @@ def model_tensor_bytes(model: nn.Module) -> int:
 
 
 def _resolve_parent(model: nn.Module, key: str) -> tuple[nn.Module, str, nn.Module, str]:
-    """解析权重 key (如 'model.layers.0.self_attn.q_proj.weight')。
-
-    返回 (grandparent_module, parent_attr_name, parent_module, param_name)
-    """
     parts = key.split(".")
     param_name = parts[-1]
     parent_attr = parts[-2]
@@ -83,7 +82,6 @@ def _list_shard_keys(model_dir: Path) -> list[tuple[Path, list[str]]]:
 
 
 def _materialize_rotary_emb(model: nn.Module, config, device: torch.device) -> None:
-    """在目标设备上重建 RoPE 非持久化 buffer（meta 设备上不会保存 inv_freq 数值）。"""
     base_model = getattr(model, "model", model)
     rotary = getattr(base_model, "rotary_emb", None)
     if rotary is not None:
@@ -98,15 +96,11 @@ def load_model(
     group_size: int = 128,
     int4_backend: str = "tinygemm",
     quant_lm_head: str | None = None,
+    untie_lm_head: bool = False,
     device: str = "cuda",
     dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[nn.Module, AutoTokenizer, LoadStats]:
-    """流式加载并按需即时量化 Qwen2.5 模型，全流程零多余内存拷贝。
-
-    参数:
-        quant        : 'bf16' | 'int8' | 'int4'（作用于所有 Transformer 层线性层）
-        quant_lm_head: None (保持 BF16) | 'int8' | 'int4'（7B 显存紧张时推荐 'int8' 省 520 MiB）
-    """
+    """流式加载并按需即时量化 Qwen2.5 模型，保证汇报配置与实际生效配置严格一致。"""
     if quant not in ("bf16", "int8", "int4"):
         raise ValueError(f"不支持的 quant 模式: {quant!r}")
     if quant_lm_head not in (None, "int8", "int4"):
@@ -117,17 +111,24 @@ def load_model(
     dev = torch.device(device)
 
     config = AutoConfig.from_pretrained(model_dir)
+    is_tied_cfg = bool(getattr(config, "tie_word_embeddings", False))
+    if is_tied_cfg and quant_lm_head is not None and not untie_lm_head:
+        raise ValueError(
+            f"模型 {model_dir.name} 开启了 tie_word_embeddings=True（lm_head 与 embed_tokens 共享权重），"
+            f"直接请求 quant_lm_head={quant_lm_head!r} 会破坏权重共享并额外增加独立 lm_head 显存。"
+            f"请传 quant_lm_head=None 保留共享 BF16 权重，或显式传 untie_lm_head=True 解绑并量化。"
+        )
+
     tokenizer = AutoTokenizer.from_pretrained(model_dir)
 
-    # 1. meta 设备构建 0 字节空壳
     with torch.device("meta"):
         model = AutoModelForCausalLM.from_config(config, dtype=dtype)
 
     shards = _list_shard_keys(model_dir)
     pending_bias: dict[str, torch.Tensor] = {}
     num_quant_layers = 0
+    lm_head_loaded_independently = False
 
-    # 2. 按分片流式加载并逐层即时量化
     for shard_path, keys in shards:
         with safe_open(str(shard_path), framework="pt", device="cpu") as f:
             for key in keys:
@@ -139,6 +140,8 @@ def load_model(
                 target_quant = quant_lm_head if is_lm_head else quant
 
                 if isinstance(parent, nn.Linear) and param_name == "weight":
+                    if is_lm_head:
+                        lm_head_loaded_independently = True
                     bias = pending_bias.pop(module_path, None)
                     if target_quant == "int4":
                         qmod = Int4QuantLinear.from_weight(
@@ -165,18 +168,32 @@ def load_model(
                     else:
                         parent.bias = nn.Parameter(tensor, requires_grad=False)
                 else:
-                    # Embedding, RMSNorm 等普通参数
                     setattr(parent, param_name, nn.Parameter(tensor, requires_grad=False))
 
-    # 3. 处理共享词表 (tie_word_embeddings=True 时 safetensors 里不含 lm_head.weight)
-    if getattr(config, "tie_word_embeddings", False):
-        if isinstance(model.lm_head, nn.Linear) and model.lm_head.weight.device.type == "meta":
-            model.lm_head.weight = model.model.embed_tokens.weight
+    # 处理共享词表 (tie_word_embeddings=True 时 safetensors 里不含独立的 lm_head.weight)
+    is_weight_tied = False
+    effective_lm_head_quant: str | None = quant_lm_head if lm_head_loaded_independently else None
 
-    # 4. 重建 RoPE 非持久化 buffer
+    if is_tied_cfg and not lm_head_loaded_independently:
+        emb_w = model.model.embed_tokens.weight
+        if quant_lm_head is None:
+            model.lm_head.weight = emb_w
+            is_weight_tied = True
+            effective_lm_head_quant = None
+        else:
+            # 用户已显式传入 untie_lm_head=True：独立量化一份 lm_head
+            if quant_lm_head == "int4":
+                model.lm_head = Int4QuantLinear.from_weight(
+                    emb_w, bias=None, group_size=group_size, backend=int4_backend
+                )
+            elif quant_lm_head == "int8":
+                model.lm_head = Int8QuantLinear.from_weight(emb_w, bias=None)
+            num_quant_layers += 1
+            is_weight_tied = False
+            effective_lm_head_quant = quant_lm_head
+
     _materialize_rotary_emb(model, config, dev)
 
-    # 5. 严格检查：不能残留任何 meta 张量或未绑定 bias
     assert not pending_bias, f"仍有未绑定的 bias: {list(pending_bias.keys())}"
     leftover_meta = [
         name
@@ -184,6 +201,14 @@ def load_model(
         if t.device.type == "meta"
     ]
     assert not leftover_meta, f"仍残留 meta 张量: {leftover_meta}"
+
+    # 最终自检：实际 lm_head 类型必须与 effective_lm_head_quant 严格匹配
+    if effective_lm_head_quant == "int4":
+        assert isinstance(model.lm_head, Int4QuantLinear)
+    elif effective_lm_head_quant == "int8":
+        assert isinstance(model.lm_head, Int8QuantLinear)
+    else:
+        assert isinstance(model.lm_head, nn.Linear)
 
     model.eval()
     gc.collect()
@@ -195,7 +220,9 @@ def load_model(
     stats = LoadStats(
         model_path=str(model_dir),
         quant=quant,
-        quant_lm_head=quant_lm_head,
+        requested_lm_head_quant=quant_lm_head,
+        effective_lm_head_quant=effective_lm_head_quant,
+        is_weight_tied=is_weight_tied,
         load_time_s=elapsed,
         weight_mib=weight_mib,
         num_quant_layers=num_quant_layers,

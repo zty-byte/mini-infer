@@ -1,12 +1,11 @@
-"""Stage 3 / Stage 4: Speculative Decoding（投机采样）引擎。
+"""Stage 3 / Stage 4 (v0.2.1): Speculative Decoding 引擎。
 
-Stage 4 核心升级：
-1. 修复跨词表对齐 Bug（P0）：例如 Qwen2.5-0.5B (vocab=151936) 与 Qwen2.5-7B (vocab=152064)
-   真实词表映射一致，但 LM Head 对齐填充维度不同。初始化时自动校验 tokenizer 词表一致性，
-   前向对齐到共同有效词表空间并屏蔽无效 padding logits 为 -inf，彻底消除随机采样维度崩溃；
-2. 新增 Adaptive Speculative Decoding（自适应动态 gamma）：根据每轮草稿接受率的滑动平均
-   (EMA) 在离散预热档位 gamma_levels=(1, 3, 5, 7) 间在线切换，高接受率代码/摘要自动扩窗提速，
-   低接受率开放问答自动缩窗止损，同时复用固定编译图零重编译开销！
+v0.2.1 加固内容：
+1. 严格参数边界校验：max_new_tokens >= 1、batch_size == 1、temperature >= 0、0 < top_p <= 1、
+   gamma_levels 非空正整数；当 decode_tokens == 0（如 max_new_tokens=1 或首词 EOS）时
+   tpot_ms / decode_tps 返回 None，杜绝 20 万 tok/s 失真统计；
+2. 向量化 Rejection Sampling（rejection_sample_batch）：对 (K+1, V) 一次性批量做 Softmax/Top-p、
+   一次性 GPU 生成 K 个均匀随机数、单次 nonzero 定位首个拒绝点，大幅减少逐 token CPU-GPU 同步。
 """
 from dataclasses import dataclass
 
@@ -23,8 +22,9 @@ class SpeculativeResult:
     token_ids: list[int]
     ttft_ms: float
     decode_ms: float
-    tpot_ms: float
-    decode_tps: float
+    tpot_ms: float | None
+    decode_tps: float | None
+    decode_tokens: int
     num_rounds: int
     total_draft_tokens: int
     total_accepted_draft: int
@@ -36,7 +36,7 @@ class SpeculativeResult:
 
 
 def logits_to_probs(logits: torch.Tensor, temperature: float, top_p: float = 1.0) -> torch.Tensor:
-    """将 (..., V) logits 转为浮点采样分布（支持 temperature 与 top-p 核采样）。"""
+    """将 (..., V) logits 批量转为浮点采样分布（支持 1D 或 2D (K+1, V) 批量输入）。"""
     scaled = logits.float() / temperature
     probs = F.softmax(scaled, dim=-1)
     if top_p < 1.0:
@@ -49,6 +49,46 @@ def logits_to_probs(logits: torch.Tensor, temperature: float, top_p: float = 1.0
     return probs
 
 
+def rejection_sample_batch(
+    draft_ids_1d: torch.Tensor,
+    draft_probs_2d: torch.Tensor,
+    target_probs_2d: torch.Tensor,
+    generator: torch.Generator | None = None,
+) -> tuple[int, int]:
+    """向量化 Rejection Sampling 核函数。
+
+    参数:
+        draft_ids_1d   : (k,) long 张量，k 个草稿 token ID
+        draft_probs_2d : (k, V) float32 张量，Draft 对应 k 步概率分布 q_0..q_{k-1}
+        target_probs_2d: (k + 1, V) float32 张量，Target 对应 k+1 步概率分布 p_0..p_k
+    返回:
+        (n_accepted, next_token_id)
+    """
+    k = draft_ids_1d.shape[0]
+    device = target_probs_2d.device
+    row_idx = torch.arange(k, device=device)
+
+    # GPU 端一次性批量取值与判定，仅产生 1 次 CPU-GPU 同步！
+    p_x = target_probs_2d[row_idx, draft_ids_1d]
+    q_x = draft_probs_2d[row_idx, draft_ids_1d]
+    u = torch.rand(k, device=device, generator=generator)
+    rejected = (u * q_x > p_x).nonzero(as_tuple=False)
+
+    if rejected.numel() == 0:
+        next_tok_id = torch.multinomial(target_probs_2d[k], 1, generator=generator).item()
+        return k, next_tok_id
+
+    first_rej = int(rejected[0].item())
+    residual = (target_probs_2d[first_rej] - draft_probs_2d[first_rej]).clamp(min=0.0)
+    res_sum = residual.sum()
+    if res_sum.item() > 1e-12:
+        residual = residual / res_sum
+    else:
+        residual = target_probs_2d[first_rej]
+    next_tok_id = torch.multinomial(residual, 1, generator=generator).item()
+    return first_rej, next_tok_id
+
+
 def rejection_sample_step(
     draft_token_ids: list[int],
     draft_probs: list[torch.Tensor],
@@ -56,32 +96,15 @@ def rejection_sample_step(
     bonus_target_prob: torch.Tensor,
     generator: torch.Generator | None = None,
 ) -> tuple[int, int]:
-    """独立的 Rejection Sampling 核函数（供引擎与分布统计单元测试共用）。
-
-    给定 k 个草稿 token 及其概率分布 q_0..q_{k-1}、Target 对应位置分布 p_0..p_{k-1}
-    以及全接受时的奖励分布 p_k，返回 (n_accepted, next_token_id)。
-    数学定理（Leviathan et al. 2023）：接受概率 min(1, p(x)/q(x)) + 拒绝后残差重采样
-    norm(max(0, p - q)) 严格保证最终输出分布与 Target 分布 p 完全一致。
-    """
-    k = len(draft_token_ids)
+    """兼容旧列表签名的薄封装，内部直接调用向量化 rejection_sample_batch。"""
     device = bonus_target_prob.device
-    for i in range(k):
-        x_id = draft_token_ids[i]
-        q_i = draft_probs[i]
-        p_i = target_probs[i]
-        u = torch.rand(1, device=device, generator=generator).item()
-        if u * q_i[x_id].item() > p_i[x_id].item():
-            residual = (p_i - q_i).clamp(min=0.0)
-            res_sum = residual.sum()
-            residual = residual / res_sum if res_sum.item() > 1e-12 else p_i
-            next_tok_id = torch.multinomial(residual, 1, generator=generator).item()
-            return i, next_tok_id
-    next_tok_id = torch.multinomial(bonus_target_prob, 1, generator=generator).item()
-    return k, next_tok_id
+    draft_ids_1d = torch.tensor(draft_token_ids, dtype=torch.long, device=device)
+    draft_probs_2d = torch.stack(draft_probs, dim=0)
+    target_probs_2d = torch.stack(target_probs + [bonus_target_prob], dim=0)
+    return rejection_sample_batch(draft_ids_1d, draft_probs_2d, target_probs_2d, generator=generator)
 
 
 def verify_tokenizer_compatibility(draft_tokenizer, target_tokenizer) -> int:
-    """校验 Draft 与 Target 的 tokenizer 词表映射完全一致，返回有效词表大小。"""
     if draft_tokenizer is None or target_tokenizer is None:
         return 0
     v_draft = draft_tokenizer.get_vocab()
@@ -95,7 +118,7 @@ def verify_tokenizer_compatibility(draft_tokenizer, target_tokenizer) -> int:
 
 
 class SpeculativeDecoder:
-    """Draft + Target 联合投机采样解码器（支持跨填充词表对齐、双端编译与自适应 gamma）。"""
+    """Draft + Target 联合投机采样解码器（支持跨词表对齐、双端编译与自适应 gamma）。"""
 
     def __init__(
         self,
@@ -111,6 +134,13 @@ class SpeculativeDecoder:
         target_tokenizer=None,
         valid_vocab_size: int | None = None,
     ):
+        if draft_cache_mode not in ("dynamic", "static"):
+            raise ValueError(f"不支持的 draft_cache_mode: {draft_cache_mode!r}")
+        if target_cache_mode not in ("dynamic", "static"):
+            raise ValueError(f"不支持的 target_cache_mode: {target_cache_mode!r}")
+        if max_cache_len <= 0:
+            raise ValueError(f"max_cache_len 必须为正整数，收到 {max_cache_len}")
+
         self.draft_model = draft_model
         self.target_model = target_model
         self.max_cache_len = max_cache_len
@@ -121,7 +151,6 @@ class SpeculativeDecoder:
         self.compile_mode = compile_mode
         self.device = next(target_model.parameters()).device
 
-        # P0 修复：对齐跨模型 LM Head 的 padding 词表空间（如 0.5B 151936 vs 7B 152064）
         tok_valid = verify_tokenizer_compatibility(draft_tokenizer, target_tokenizer)
         if valid_vocab_size is None and tok_valid > 0:
             valid_vocab_size = tok_valid
@@ -163,7 +192,6 @@ class SpeculativeDecoder:
         self._compiled_target_verify: dict[int, object] = {}
 
     def _align_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        """将任意端 logits 切片对齐到共同词表空间，并屏蔽尾部无效 padding 槽位。"""
         if logits.shape[-1] > self.shared_vocab_size:
             logits = logits[..., : self.shared_vocab_size]
         if self.valid_vocab_size < self.shared_vocab_size:
@@ -264,18 +292,33 @@ class SpeculativeDecoder:
         up_threshold: float = 0.68,
         down_threshold: float = 0.42,
     ) -> SpeculativeResult:
-        """执行投机采样生成（支持固定 gamma 与自适应离散档位 gamma_levels）。
+        # 严格参数边界校验
+        if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1 or prompt_ids.shape[1] < 1:
+            raise ValueError(f"当前投机解码仅支持 shape=(1, S>=1)，收到 {prompt_ids.shape}")
+        if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 1:
+            raise ValueError(f"max_new_tokens 必须是 >= 1 的整数，收到 {max_new_tokens!r}")
+        if isinstance(gamma, bool) or not isinstance(gamma, int) or gamma < 1:
+            raise ValueError(f"gamma 必须是 >= 1 的整数，收到 {gamma!r}")
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or temperature < 0.0:
+            raise ValueError(f"temperature 必须 >= 0.0，收到 {temperature!r}")
+        if isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or not (0.0 < top_p <= 1.0):
+            raise ValueError(f"top_p 必须满足 0 < top_p <= 1.0，收到 {top_p!r}")
 
-        循环不变式（每轮开始前严格成立）：
-        - `draft_cache` 与 `target_cache` 当前均已缓存 `[0 .. cache_len - 1]`（长度均为 `cache_len`）；
-        - `last_token` 是位于位置 `cache_len` 的最新已接受 token，尚未写入任何一方 KV Cache。
-        """
-        if gamma < 1:
-            raise ValueError(f"gamma 必须 >= 1，收到 {gamma}")
-        if prompt_ids.shape[0] != 1:
-            raise ValueError(f"当前投机解码仅支持 batch=1，收到 shape={prompt_ids.shape}")
+        if adaptive_gamma:
+            if not gamma_levels or any(
+                isinstance(g, bool) or not isinstance(g, int) or g < 1 for g in gamma_levels
+            ):
+                raise ValueError(f"gamma_levels 必须为非空正整数序列，收到 {gamma_levels!r}")
+            if not (0.0 <= ema_decay < 1.0):
+                raise ValueError(f"ema_decay 必须在 [0, 1) 内，收到 {ema_decay!r}")
+            if not (0.0 <= down_threshold <= up_threshold <= 1.0):
+                raise ValueError(
+                    f"必须满足 0 <= down_threshold <= up_threshold <= 1，收到 {down_threshold}, {up_threshold}"
+                )
+            sorted_levels = tuple(sorted(set(gamma_levels)))
+        else:
+            sorted_levels = (gamma,)
 
-        sorted_levels = tuple(sorted(set(gamma_levels)))
         max_possible_g = max(sorted_levels) if adaptive_gamma else gamma
         if prompt_ids.shape[1] + max_new_tokens + max_possible_g + 1 > self.max_cache_len and (
             self.draft_cache_mode == "static" or self.target_cache_mode == "static"
@@ -314,11 +357,8 @@ class SpeculativeDecoder:
         total_accepted_draft = 0
         gamma_sum = 0
 
-        # 自适应 gamma 状态初始化
         if adaptive_gamma:
-            level_idx = min(
-                range(len(sorted_levels)), key=lambda idx: abs(sorted_levels[idx] - gamma)
-            )
+            level_idx = min(range(len(sorted_levels)), key=lambda idx: abs(sorted_levels[idx] - gamma))
             cur_gamma = sorted_levels[level_idx]
         else:
             level_idx = 0
@@ -336,7 +376,6 @@ class SpeculativeDecoder:
             total_draft += k
             gamma_sum += k
 
-            # --- 2a. Draft 连续猜 k 个 token ---
             draft_tokens: list[torch.Tensor] = []
             draft_probs: list[torch.Tensor] = []
             d_in = last_token
@@ -351,19 +390,15 @@ class SpeculativeDecoder:
                 draft_tokens.append(d_tok)
                 d_in = d_tok
 
-            # --- 2b. Target 一次并行验证 [last_token, d_1, ..., d_k] ---
             verify_ids = torch.cat([last_token] + draft_tokens, dim=1)
-            use_compiled = (k == cur_gamma) and (
-                (not adaptive_gamma) or (k in sorted_levels)
-            )
+            use_compiled = (k == cur_gamma) and ((not adaptive_gamma) or (k in sorted_levels))
             target_logits = self._verify_target(
                 verify_ids, cache_len, target_cache, use_compiled=use_compiled
             )[0]
 
-            # --- 2c. 接受 / 拒绝判定 ---
+            draft_ids_1d = torch.cat(draft_tokens, dim=1)[0]
             if temperature == 0.0:
                 target_preds = target_logits.argmax(dim=-1)
-                draft_ids_1d = torch.cat(draft_tokens, dim=1)[0]
                 mismatch = (draft_ids_1d != target_preds[:k]).nonzero(as_tuple=False)
                 if mismatch.numel() == 0:
                     n_accepted = k
@@ -372,18 +407,15 @@ class SpeculativeDecoder:
                     n_accepted = int(mismatch[0].item())
                     next_tok_id = target_preds[n_accepted].item()
             else:
-                target_probs_all = [logits_to_probs(target_logits[i], temperature, top_p) for i in range(k + 1)]
-                n_accepted, next_tok_id = rejection_sample_step(
-                    draft_token_ids=[t.item() for t in draft_tokens],
-                    draft_probs=draft_probs,
-                    target_probs=target_probs_all[:k],
-                    bonus_target_prob=target_probs_all[k],
-                    generator=gen,
+                # 向量化批量概率计算与 Rejection Sampling
+                target_probs_2d = logits_to_probs(target_logits, temperature, top_p)  # (k+1, V)
+                draft_probs_2d = torch.stack(draft_probs, dim=0)                      # (k, V)
+                n_accepted, next_tok_id = rejection_sample_batch(
+                    draft_ids_1d, draft_probs_2d, target_probs_2d, generator=gen
                 )
 
             total_accepted_draft += n_accepted
 
-            # --- 2c'. Adaptive Gamma 在线更新 ---
             if adaptive_gamma:
                 round_alpha = n_accepted / max(k, 1)
                 ema_alpha = ema_decay * ema_alpha + (1.0 - ema_decay) * round_alpha
@@ -403,7 +435,6 @@ class SpeculativeDecoder:
             if len(generated) >= max_new_tokens or (eos_token_id is not None and generated[-1] == eos_token_id):
                 break
 
-            # --- 2d. 精确同步并回滚双端 KV Cache ---
             new_cache_len = cache_len + n_accepted + 1
             if n_accepted == k:
                 _ = self._draft_one(draft_tokens[-1], cache_len + k, draft_cache)
@@ -419,12 +450,20 @@ class SpeculativeDecoder:
 
         ttft_ms = e0.elapsed_time(e1)
         decode_ms = e1.elapsed_time(e2)
-        decode_tokens = max(len(generated) - 1, 1)
-        tpot_ms = decode_ms / decode_tokens
-        decode_tps = 1000.0 / tpot_ms if tpot_ms > 0 else 0.0
-        acc_rate = total_accepted_draft / max(total_draft, 1)
-        mean_per_round = decode_tokens / max(num_rounds, 1)
-        avg_gamma = gamma_sum / max(num_rounds, 1)
+        decode_tokens = len(generated) - 1
+        if decode_tokens <= 0:
+            tpot_ms = None
+            decode_tps = None
+            acc_rate = 0.0
+            mean_per_round = 0.0
+            avg_gamma = 0.0
+        else:
+            tpot_ms = decode_ms / decode_tokens
+            decode_tps = 1000.0 / tpot_ms if tpot_ms > 0 else None
+            acc_rate = total_accepted_draft / max(total_draft, 1)
+            mean_per_round = decode_tokens / max(num_rounds, 1)
+            avg_gamma = gamma_sum / max(num_rounds, 1)
+
         peak_mib = torch.cuda.max_memory_allocated() / (1024 ** 2)
         kv_mib = (get_kv_cache_bytes(draft_cache) + get_kv_cache_bytes(target_cache)) / (1024 ** 2)
 
@@ -434,6 +473,7 @@ class SpeculativeDecoder:
             decode_ms=decode_ms,
             tpot_ms=tpot_ms,
             decode_tps=decode_tps,
+            decode_tokens=decode_tokens,
             num_rounds=num_rounds,
             total_draft_tokens=total_draft,
             total_accepted_draft=total_accepted_draft,

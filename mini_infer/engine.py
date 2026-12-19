@@ -1,4 +1,4 @@
-"""统一推理引擎：支持 Dynamic / Static / Static-INT8 KV Cache、Chunked Prefill 与 torch.compile。"""
+"""统一推理引擎（v0.2.1）：严格单流边界校验 + 准确 Decode 统计 + Chunked Prefill + StaticInt8KV。"""
 from dataclasses import dataclass
 
 import torch
@@ -12,14 +12,14 @@ from mini_infer.kv_cache import Int8KVCache, StaticInt8KVCache
 class GenResult:
     token_ids: list[int]
     ttft_ms: float
-    tpot_ms: float
-    decode_tps: float
+    tpot_ms: float | None       # 若 decode_steps == 0（如 max_new_tokens=1 或首词 EOS），返回 None
+    decode_tps: float | None
+    decode_steps: int
     kv_mib: float
     peak_vram_mib: float
 
 
 def get_kv_cache_bytes(cache) -> int:
-    """统计 DynamicCache / StaticCache / (Static)Int8KVCache 实际占用的 KV 显存字节数（含 scale 元数据）。"""
     if cache is None:
         return 0
     if hasattr(cache, "layers"):
@@ -39,7 +39,6 @@ def get_kv_cache_bytes(cache) -> int:
 
 
 def get_cache_seq_len(cache) -> int:
-    """兼容 transformers 5.x 各类 Cache，返回 Python int 当前有效长度。"""
     if cache is None:
         return 0
     seq_len = cache.get_seq_length()
@@ -47,7 +46,8 @@ def get_cache_seq_len(cache) -> int:
 
 
 def rollback_cache(cache, new_len: int) -> None:
-    """将 KV Cache 精确回滚到长度 new_len（供投机采样拒绝草稿后回滚使用）。"""
+    if new_len < 0:
+        raise ValueError(f"new_len 不能为负数: {new_len}")
     cur_len = get_cache_seq_len(cache)
     if new_len > cur_len:
         raise ValueError(f"无法回滚到更长位置: cur_len={cur_len}, new_len={new_len}")
@@ -57,16 +57,7 @@ def rollback_cache(cache, new_len: int) -> None:
 
 
 class InferenceEngine:
-    """轻量级统一单流推理引擎。
-
-    支持的缓存模式：
-    - cache_mode="dynamic"     : 默认 BF16 DynamicCache
-    - cache_mode="static"      : 预分配 BF16 StaticCache（可配合 compile_decode=True 启用 CUDA Graph）
-    - cache_mode="int8"        : 动态拼接 INT8 KV Cache（对照基线）
-    - cache_mode="static_int8" : 预分配原地写入 INT8 KV Cache（零 torch.cat，长上下文显存 -49%）
-
-    同时内置 `prefill_chunk_size` 参数，支持将长 Prompt 分块预填充并跳过中间 token 的 lm_head 投影。
-    """
+    """轻量级单流推理引擎（当前明确限定 batch_size == 1）。"""
 
     def __init__(
         self,
@@ -80,6 +71,8 @@ class InferenceEngine:
             raise ValueError(f"不支持的 cache_mode: {cache_mode!r}")
         if compile_decode and cache_mode != "static":
             raise ValueError("compile_decode=True 需要配合 cache_mode='static' 以保持静态显存地址")
+        if max_cache_len <= 0:
+            raise ValueError(f"max_cache_len 必须是正整数，收到 {max_cache_len}")
 
         self.model = model
         self.cache_mode = cache_mode
@@ -106,10 +99,11 @@ class InferenceEngine:
             )
             return out.logits[:, -1, :]
 
-        if compile_decode:
-            self._decode_step_fn = torch.compile(_decode_one, mode=compile_mode, fullgraph=False)
-        else:
-            self._decode_step_fn = _decode_one
+        self._decode_step_fn = (
+            torch.compile(_decode_one, mode=compile_mode, fullgraph=False)
+            if compile_decode
+            else _decode_one
+        )
 
     def new_cache(self):
         if self.cache_mode == "static":
@@ -131,9 +125,13 @@ class InferenceEngine:
         cache,
         chunk_size: int | None = None,
     ) -> torch.Tensor:
-        """执行 Prefill（支持可选 Chunked Prefill 跳过中间 lm_head 投影），返回末位 logits (B, V)。"""
+        if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1 or prompt_ids.shape[1] < 1:
+            raise ValueError(f"当前单流引擎仅支持 shape=(1, S>=1)，收到 {prompt_ids.shape}")
+        if chunk_size is not None and (isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1):
+            raise ValueError(f"chunk_size 必须为正整数或 None，收到 {chunk_size!r}")
+
         seq_len = prompt_ids.shape[1]
-        if chunk_size is not None and chunk_size > 0 and seq_len > chunk_size:
+        if chunk_size is not None and seq_len > chunk_size:
             last_hidden = None
             for start in range(0, seq_len, chunk_size):
                 end = min(start + chunk_size, seq_len)
@@ -160,7 +158,8 @@ class InferenceEngine:
 
     @torch.inference_mode()
     def decode_one(self, token_id: torch.Tensor, pos: int, cache) -> torch.Tensor:
-        """单步 Decode，返回 logits (B, vocab_size)。"""
+        if token_id.shape != (1, 1):
+            raise ValueError(f"decode_one 要求 shape=(1, 1)，收到 {token_id.shape}")
         if self.cache_mode == "static":
             cache_pos = torch.tensor([pos], dtype=torch.long, device=self.device)
             logits = self._decode_step_fn(token_id, cache_pos, cache)
@@ -175,7 +174,7 @@ class InferenceEngine:
     @torch.inference_mode()
     def warmup(self, prompt_len: int = 16, decode_steps: int = 4) -> None:
         dummy = torch.ones((1, prompt_len), dtype=torch.long, device=self.device)
-        self.generate(dummy, max_new_tokens=decode_steps)
+        self.generate(dummy, max_new_tokens=max(decode_steps, 2))
 
     @torch.inference_mode()
     def generate(
@@ -185,7 +184,10 @@ class InferenceEngine:
         eos_token_id: int | None = None,
         prefill_chunk_size: int | None = None,
     ) -> GenResult:
-        """贪心生成并精确拆分记录 TTFT、TPOT 与峰值显存。"""
+        if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1 or prompt_ids.shape[1] < 1:
+            raise ValueError(f"当前单流引擎仅支持 batch_size=1 且长度>=1，收到 shape={prompt_ids.shape}")
+        if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 1:
+            raise ValueError(f"max_new_tokens 必须是 >= 1 的整数，收到 {max_new_tokens!r}")
         if (
             self.cache_mode in ("static", "static_int8")
             and prompt_ids.shape[1] + max_new_tokens > self.max_cache_len
@@ -224,8 +226,13 @@ class InferenceEngine:
 
         ttft_ms = e0.elapsed_time(e1)
         decode_ms = e1.elapsed_time(e2)
-        tpot_ms = decode_ms / max(steps, 1)
-        decode_tps = 1000.0 / tpot_ms if tpot_ms > 0 else 0.0
+        if steps == 0:
+            tpot_ms = None
+            decode_tps = None
+        else:
+            tpot_ms = decode_ms / steps
+            decode_tps = 1000.0 / tpot_ms if tpot_ms > 0 else None
+
         kv_mib = get_kv_cache_bytes(cache) / (1024 ** 2)
         peak_mib = torch.cuda.max_memory_allocated() / (1024 ** 2)
         token_ids = torch.cat(generated, dim=1)[0].tolist()
@@ -235,6 +242,7 @@ class InferenceEngine:
             ttft_ms=ttft_ms,
             tpot_ms=tpot_ms,
             decode_tps=decode_tps,
+            decode_steps=steps,
             kv_mib=kv_mib,
             peak_vram_mib=peak_mib,
         )

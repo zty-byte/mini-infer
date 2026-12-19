@@ -1,0 +1,158 @@
+{
+  "code_python": {
+    "first_diff_positions": {
+      "eager_dyn_vs_eager_static": 57,
+      "eager_static_vs_compiled_m1": 57,
+      "eager_static_vs_spec_eager": 128,
+      "eager_static_vs_spec_compiled": 128,
+      "compiled_m1_vs_spec_compiled": 57,
+      "spec_eager_vs_spec_compiled": 128
+    },
+    "div_detail": {
+      "div_pos": 57,
+      "compiled_m1_tok": [
+        7546,
+        " integer"
+      ],
+      "spec_compiled_tok": [
+        897,
+        " value"
+      ],
+      "eager_static_tok": [
+        897,
+        " value"
+      ],
+      "top5": [
+        [
+          897,
+          " value",
+          33.0
+        ],
+        [
+          7546,
+          " integer",
+          33.0
+        ],
+        [
+          2169,
+          " target",
+          32.25
+        ],
+        [
+          2392,
+          " element",
+          28.25
+        ],
+        [
+          1372,
+          " number",
+          25.5
+        ]
+      ]
+    }
+  },
+  "tech_explain": {
+    "first_diff_positions": {
+      "eager_dyn_vs_eager_static": 94,
+      "eager_static_vs_compiled_m1": 49,
+      "eager_static_vs_spec_eager": 128,
+      "eager_static_vs_spec_compiled": 94,
+      "compiled_m1_vs_spec_compiled": 49,
+      "spec_eager_vs_spec_compiled": 94
+    },
+    "div_detail": {
+      "div_pos": 49,
+      "compiled_m1_tok": [
+        14049,
+        "batch"
+      ],
+      "spec_compiled_tok": [
+        25979,
+        "chunk"
+      ],
+      "eager_static_tok": [
+        25979,
+        "chunk"
+      ],
+      "top5": [
+        [
+          25979,
+          "chunk",
+          22.875
+        ],
+        [
+          14049,
+          "batch",
+          22.75
+        ],
+        [
+          2413,
+          "num",
+          20.5
+        ],
+        [
+          15512,
+          "sequence",
+          20.375
+        ],
+        [
+          21094,
+          "tile",
+          19.125
+        ]
+      ]
+    }
+  },
+  "structured_summary": {
+    "first_diff_positions": {
+      "eager_dyn_vs_eager_static": 128,
+      "eager_static_vs_compiled_m1": 128,
+      "eager_static_vs_spec_eager": 128,
+      "eager_static_vs_spec_compiled": 37,
+      "compiled_m1_vs_spec_compiled": 37,
+      "spec_eager_vs_spec_compiled": 37
+    },
+    "div_detail": {
+      "div_pos": 37,
+      "compiled_m1_tok": [
+        10306,
+        " maintain"
+      ],
+      "spec_compiled_tok": [
+        21129,
+        " preserve"
+      ],
+      "eager_static_tok": [
+        10306,
+        " maintain"
+      ],
+      "top5": [
+        [
+          10306,
+          " maintain",
+          22.375
+        ],
+        [
+          21129,
+          " preserve",
+          22.375
+        ],
+        [
+          14060,
+          " retain",
+          21.625
+        ],
+        [
+          5978,
+          " ensure",
+          20.75
+        ],
+        [
+          2506,
+          " keep",
+          20.125
+        ]
+      ]
+    }
+  }
+}
