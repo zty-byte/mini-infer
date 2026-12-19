@@ -1,0 +1,54 @@
+{
+  "model": "Qwen2.5-7B-Instruct",
+  "gpu_bw_gbps": 317.3,
+  "rows": [
+    {
+      "config_name": "INT4(TinyGEMM) + Dynamic",
+      "quant": "int4",
+      "backend": "tinygemm",
+      "cache_mode": "dynamic",
+      "compiled": false,
+      "load_s": 24.49,
+      "weight_mib": 5385.6,
+      "peak_vram_mib": 5451.6,
+      "ttft_ms": 245.95,
+      "tpot_ms": 25.89,
+      "decode_tps": 38.6,
+      "eff_bw_gbps": 218.5,
+      "mbu_pct": 68.9,
+      "ppl": 13.289
+    },
+    {
+      "config_name": "INT4(TinyGEMM) + Static",
+      "quant": "int4",
+      "backend": "tinygemm",
+      "cache_mode": "static",
+      "compiled": false,
+      "load_s": 8.37,
+      "weight_mib": 5385.6,
+      "peak_vram_mib": 5461.9,
+      "ttft_ms": 241.61,
+      "tpot_ms": 30.97,
+      "decode_tps": 32.3,
+      "eff_bw_gbps": 182.8,
+      "mbu_pct": 57.6,
+      "ppl": 13.289
+    },
+    {
+      "config_name": "INT4(TinyGEMM) + Static + Compile",
+      "quant": "int4",
+      "backend": "tinygemm",
+      "cache_mode": "static",
+      "compiled": true,
+      "load_s": 6.8,
+      "weight_mib": 5385.6,
+      "peak_vram_mib": 5461.9,
+      "ttft_ms": 239.13,
+      "tpot_ms": 16.75,
+      "decode_tps": 59.7,
+      "eff_bw_gbps": 338.0,
+      "mbu_pct": 106.5,
+      "ppl": 13.289
+    }
+  ]
+}

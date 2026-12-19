@@ -1,0 +1,21 @@
+# Virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Downloaded LLM weights (never commit multi-GB checkpoints!)
+models/
+*.safetensors
+*.bin
+*.pt
+*.gguf
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
