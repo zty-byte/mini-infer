@@ -106,12 +106,12 @@ def bench_one_config(
     runs: int,
     gpu_bw_gbps: float,
 ) -> BenchRow:
+    if gen_len < 2:
+        raise ValueError(f"Decode benchmark requires gen_len >= 2, got {gen_len}")
     gc.collect()
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
 
-    if gen_len < 2:
-        raise ValueError(f"Decode benchmark requires gen_len >= 2, got {gen_len}")
     model, tokenizer, load_stats = load_model(
         model_path,
         quant=quant,
