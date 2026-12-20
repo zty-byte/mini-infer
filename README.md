@@ -1,19 +1,32 @@
-# Mini-Infer v0.2.2 (`v0.2.2-dense-stable`) · 8 GB 消费级显卡 LLM 推理系统优化引擎
+# Mini-Infer
 
-在单张 **8 GB 显存（RTX 5060 Laptop）+ 7.4 GiB WSL2 内存** 的受限笔记本上，纯用 PyTorch 构建面向开源标准架构（**Qwen2.5 0.5B / 3B / 7B**）的端到端 LLM 推理优化引擎：
+**A lightweight LLM inference engine for memory-constrained consumer GPUs.**
+面向低显存消费级 GPU（**8 GB VRAM + 7.4 GiB WSL2 RAM**）的轻量级大模型推理引擎，基于纯 PyTorch 实现流式量化加载、INT4 片上融合计算、长上下文 KV Cache 优化与自适应投机采样——将原本无法加载的 14.2 GiB `Qwen2.5-7B` 跑出 **148.9 tok/s** 峰值并稳定支持 **16K 上下文**。
 
-- **零 OOM 流式 `meta`-device 分片量化加载**：在 7.4 GiB 内存 + 8 GB 显存下，7 秒内将原版 14.2 GiB 的 **Qwen2.5-7B** 压缩至 **4.57 GiB**（加载峰值内存 < 500 MiB），且对共享词表模型严格校验配置一致性；
-- **Group-wise INT4 双后端（PyTorch 位打包参考 + 原生 CUDA TinyGEMM `4.56×` 融合加速）** 与 Per-Channel INT8；
-- **StaticCache + `torch.compile`（CUDA Graph）** 砸碎调度墙，叠加引擎内置 **Chunked Prefill** 与严格防脏读的 **`StaticInt8KVCache`** 化解 16K 长上下文 OOM；
-- **Adaptive Speculative Decoding（自适应投机采样）**：支持跨词表 padding 对齐（`0.5B 151,936 → 7B 152,064`）、Greedy 与向量化无损 Rejection Sampling、双端定长编译验证图与精确 KV 回滚。
+[![CI](https://github.com/zty-byte/mini-infer/actions/workflows/ci.yml/badge.svg)](https://github.com/zty-byte/mini-infer/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
+[![PyTorch 2.5+](https://img.shields.io/badge/PyTorch-2.5%2B-EE4C2C.svg)](pyproject.toml)
+[![Tag](https://img.shields.io/badge/Baseline-v0.2.2--dense--stable-0F9D8A.svg)](https://github.com/zty-byte/mini-infer/tags)
 
-完整实验数据、调和/算术双口径对比、四域 PPL/KL 回归与 3B 分叉隔离诊断见 [reports/benchmark_results.md](reports/benchmark_results.md)。
+[快速开始](#从零复现指南) · [系统架构](#系统架构) · [实验总报告](reports/benchmark_results.md) · [原始 JSON 数据](reports/) · [核心代码](mini_infer/)
+
+| 0.5B Decode | 7B Decode (Peak) | 7B Long Context | Hardware Budget |
+| :---: | :---: | :---: | :---: |
+| **350.0 tok/s** | **148.9 tok/s** | **16K Tokens** | **8 GB VRAM** |
+| `10.0×` vs BF16 · `491 MiB` | 从 14.2 GiB OOM → `5.03 GiB` | `5.25 GiB` · KV `-49.2%` | RTX 5060 Laptop + 7.4 GiB RAM |
+
+<p align="center">
+  <img src="assets/hero_benchmarks.png" alt="Mini-Infer 3-Panel Benchmark Results" width="100%">
+</p>
+
+> **图表说明**：由 [`scripts/plot_benchmarks.py`](scripts/plot_benchmarks.py) 直接读取 [`reports/*.json`](reports/) 真实实测数据自动生成（同时提供矢量版 [`assets/hero_benchmarks.svg`](assets/hero_benchmarks.svg)）。左图投机采样展示三类任务峰值（完整峰值 / 算术均值 / 调和均值 / 最低值见下表与[实验总报告](reports/benchmark_results.md)）；中图同时标出 8 GB 物理显存与 95% 实测硬上限（~7.56 GiB）；右图如实保留固定大 `K=7` 在低接受率任务上的负加速（`0.89×`）。
 
 ---
 
 ## 核心实测汇总（RTX 5060 Laptop 8 GB）
 
-| 模型规模 | 朴素基线（BF16 Eager） | Mini-Infer 方案 | 峰值显存 | Decode 吞吐（峰值 / 均值 / 最低） |
+| 模型规模 | 朴素基线（BF16 Eager） | Mini-Infer 方案 | 峰值显存 | Decode 吞吐（峰值 / 算术均值 / 最低） |
 |---|---|---|---:|---:|
 | **Qwen2.5-0.5B** | 998 MiB · 35.0 tok/s | INT4 TinyGEMM + Static + Compile | **491 MiB** (-51%) | **350.0 tok/s**（单流 **10.0×**） |
 | **Qwen2.5-3B (BF16)** | 6,046 MiB · 28.6 tok/s | BF16 + Compile + `0.5B-INT4` 投机 | 6,546 MiB | **130.2 / 102.0 / 70.7 tok/s** |
@@ -24,36 +37,67 @@
 
 ---
 
+## 系统架构
+
+```mermaid
+flowchart LR
+    subgraph Load["1. Zero-OOM Streaming Loader"]
+        W["Qwen2.5 Safetensors"] --> M["Meta Device Skeleton"]
+        M --> Q["On-the-fly INT4 TinyGEMM / INT8"]
+        Q --> TM["Target Model (3B / 7B)"]
+        Q --> DM["Draft Model (0.5B)"]
+    end
+
+    subgraph Engine["2. Single-Stream Engine & Long Context"]
+        TM --> IE["InferenceEngine"]
+        IE --> CP["Chunked Prefill (chunk=512)"]
+        IE --> SC["StaticCache + torch.compile"]
+        IE --> I8["StaticInt8KVCache (O(1) Rollback)"]
+    end
+
+    subgraph Spec["3. Speculative Decoding Loop"]
+        TM --> SD["SpeculativeDecoder"]
+        DM --> SD
+        SD --> VA["Cross-Vocab Padding Mask"]
+        SD --> AG["Adaptive Gamma (1, 2, 3, 5)"]
+        SD --> RS["Vectorized Rejection Sampling"]
+        SD --> RB["Exact KV Cache Rollback"]
+    end
+```
+
+### 关键技术特性
+- **零 OOM 流式 `meta`-device 量化加载**（`mini_infer/loader.py`）：7 秒内将 14.2 GiB `Qwen2.5-7B` 流式压缩至 4.57 GiB，严格保护 `tie_word_embeddings` 配置一致性。
+- **Group-wise INT4 双后端**（`mini_infer/quant/int4.py`）：PyTorch 2-in-1 位打包参考后端 + 原生 CUDA TinyGEMM（`_weight_int4pack_mm`）片上解包融合，单层 M=1 GEMV 实测 **4.56×**。
+- **长上下文显存管理**（`mini_infer/engine.py`, `mini_infer/kv_cache.py`）：引擎内置 Chunked Prefill 与预分配 `StaticInt8KVCache`（跨 Transformers 5.x 嵌套 `kwargs` 全链位置校验 + 防跨请求脏读 + $O(1)$ 回滚）。
+- **自适应投机采样**（`mini_infer/speculative/decoder.py`）：跨词表 padding 对齐（`0.5B 151,936 → 7B 152,064`）、向量化无损 Rejection Sampling（60k 样本 TV 距离 `0.00378` + 21 组多步确定性拒绝分支验证）、双端定长编译验证图。
+
+---
+
 ## 项目结构
 
 ```text
 mini-infer/
+├── .github/workflows/ci.yml        # GitHub Actions 纯 CPU 自动化 CI（语法 + 5 组核心单测）
 ├── LICENSE                         # MIT 开源协议
-├── pyproject.toml                  # 包声明与运行时依赖 (v0.2.2)
-├── .gitignore                      # 严格排除 .venv/ 与 models/
+├── pyproject.toml                  # 包声明与运行时/绘图可选依赖 (v0.2.2)
+├── assets/                         # README 主图（300 DPI PNG + 矢量 SVG）
 ├── mini_infer/
 │   ├── quant/
 │   │   ├── int8.py                 # Per-Channel 对称 INT8 权重量化
 │   │   └── int4.py                 # Group-wise 非对称 INT4（PyTorch 位打包 + CUDA TinyGEMM）
-│   ├── loader.py                   # 零 OOM 流式 meta-device 分片量化加载器（含共享词表诚实校验）
+│   ├── loader.py                   # 零 OOM 流式 meta-device 分片量化加载器
 │   ├── engine.py                   # 统一单流引擎（Dynamic/Static/StaticInt8 KV + Chunked Prefill + Compile）
 │   ├── kv_cache.py                 # Int8KVCache 与防脏读预分配 StaticInt8KVCache
 │   └── speculative/
 │       └── decoder.py              # 投机采样（跨词表对齐 + 向量化 Rejection Sampling + Adaptive + 双端编译）
-├── bench/
-│   ├── baseline_bench.py           # 显卡真实带宽上限 + TTFT / TPOT / MBU 基线体检
-│   ├── quant_bench.py              # BF16 / INT8 / INT4 / Compile 吞吐与严谨双口径 MBU
-│   ├── quality_bench.py            # 四域快速回归（严格 token 加权 Corpus PPL + KL 散度）
-│   ├── long_context_bench.py       # 512~16K 长上下文 OOM 临界点对照
-│   ├── spec_bench.py               # 多任务 × 多 K 投机采样对照（vs Eager & vs Compile）
-│   ├── stage4_bench.py             # StaticInt8KVCache 与 Adaptive 投机采样对照
-│   └── divergence_debug.py         # 3B-INT4 Eager vs Compile 分叉隔离诊断脚本
+├── bench/                          # Roofline / 量化 / 四域 PPL+KL / 长上下文 / 投机采样 / 3B 分叉诊断基准
 ├── scripts/
 │   ├── demo.py                     # 统一 CLI 推理演示（支持 --adaptive 与 --prefill-chunk-size）
-│   ├── run_all_tests.py            # 一键全套 5 组自动化验收测试
+│   ├── plot_benchmarks.py          # 直接读取 reports/*.json 复现三联主图（PNG + SVG）
+│   ├── run_all_tests.py            # 一键 GPU 全套 5 组自动化验收测试
 │   ├── download_models.py          # Qwen2.5 模型自动镜像下载
 │   └── inspect_weights.py          # safetensors 权重结构核验
-├── tests/                          # 5 套全覆盖测试（含边界校验、60k TV 检验、0.5B->7B 双编译随机回归）
+├── tests/                          # 纯 CPU CI 单测 (test_cpu_unit.py) + 5 套 GPU 端到端验收测试
 └── reports/                        # 完整实验报告与 15 份原始 JSON 实测数据
 ```
 
@@ -61,25 +105,28 @@ mini-infer/
 
 ## 从零复现指南
 
-### 1. 创建全新虚拟环境并安装依赖（推荐 WSL2 Ubuntu + NVIDIA CUDA）
+### 1. 创建全新虚拟环境并安装依赖
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 
-# 先按本地 CUDA 驱动安装对应 PyTorch（参考已验证环境：torch==2.11.0+cu128, transformers==5.27.1）
+# 按本地 CUDA 驱动安装对应 PyTorch（参考已验证环境：torch==2.11.0+cu128, transformers==5.27.1）
 pip install --index-url https://download.pytorch.org/whl/cu128 "torch>=2.5.0"
 
-# 安装本项目及全部运行时依赖（transformers, safetensors, huggingface-hub）
+# 安装本项目及全部运行时依赖（如需重绘图表请改用 pip install -e ".[plot]"）
 pip install -e .
 ```
 
-### 2. 下载 Qwen2.5 权重
+### 2. 无 GPU 快速验收（CI 同款纯 CPU 单测）与图表复现
 ```bash
-python scripts/download_models.py Qwen/Qwen2.5-0.5B-Instruct Qwen/Qwen2.5-3B-Instruct Qwen/Qwen2.5-7B-Instruct
+python tests/test_cpu_unit.py        # ~2 秒，无需 GPU 与权重，验证量化/缓存防脏读/60k TV/21 组多步拒绝分支
+python scripts/plot_benchmarks.py    # 直接从 reports/*.json 重新生成 assets/hero_benchmarks.{png,svg}
 ```
 
-### 3. 运行全套自动化验收测试（5/5）
+### 3. 下载 Qwen2.5 权重并运行完整 GPU 验收测试（5/5）
 ```bash
+python scripts/download_models.py Qwen/Qwen2.5-0.5B-Instruct Qwen/Qwen2.5-3B-Instruct Qwen/Qwen2.5-7B-Instruct
+
 python scripts/run_all_tests.py           # 完整测试（含 60k 分布 TV 检验与 0.5B->7B 双端编译随机回归）
 python scripts/run_all_tests.py --fast    # 快速回归（仅需 0.5B）
 ```

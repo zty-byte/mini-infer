@@ -10,6 +10,8 @@
 
 ## 1. 核心结果总览（峰值 / 均值 / 最低值）
 
+![Mini-Infer 3-Panel Benchmark Overview](../assets/hero_benchmarks.png)
+
 | 模型规模 | 朴素基线（BF16 Eager） | Mini-Infer 方案 | 峰值显存 | Decode 吞吐（峰值 / 算术均值 / 最低） |
 |---|---|---|---:|---:|
 | **Qwen2.5-0.5B** | 998 MiB · 35.0 tok/s | INT4 TinyGEMM + Static + Compile | **491 MiB** (-51%) | **350.0 tok/s**（单流 **10.0×**） |
