@@ -21,6 +21,7 @@ import torch.nn as nn
 
 from bench.baseline_bench import run_once as baseline_run_once
 from bench.quant_bench import bench_one_config
+from mini_infer.chat_utils import IncrementalTextDecoder, build_trimmed_prompt_ids
 from mini_infer.kv_cache import Int8KVCache, StaticInt8KVCache
 from mini_infer.loader import load_model
 from mini_infer.quant.int4 import Int4QuantLinear
@@ -245,10 +246,74 @@ def test_api_contracts_and_reports_cpu() -> None:
     print(f"  PASS ({len(report_jsons)} report JSON files validated)")
 
 
+def test_streaming_decoder_and_history_trim_cpu() -> None:
+    print("[CPU Test 6] IncrementalTextDecoder (Chinese + Emoji + Code UTF-8) & turn-level history trimming...")
+
+    class _ByteTokenizer:
+        """Simulates byte-level BPE where multi-byte UTF-8 chars arrive 1 byte per token."""
+        def __init__(self):
+            self.eos_id = 256
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            return list(text.encode("utf-8"))
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = True, clean_up_tokenization_spaces: bool = False) -> str:
+            raw = bytes(i for i in ids if not (skip_special_tokens and i == self.eos_id))
+            return raw.decode("utf-8", errors="replace")
+
+        def apply_chat_template(self, messages: list[dict[str, str]], tokenize: bool = True, add_generation_prompt: bool = True) -> list[int]:
+            text = "".join(f"<{m['role']}>{m['content']}</{m['role']}>" for m in messages)
+            if add_generation_prompt:
+                text += "<assistant>"
+            return self.encode(text)
+
+    tok = _ByteTokenizer()
+    mixed_sample = "量化加速推理 🚀！```python\ndef add(a, b): return a + b  # 中文注释 ✅\n```"
+    token_stream = tok.encode(mixed_sample) + [tok.eos_id]
+
+    dec = IncrementalTextDecoder(tok, skip_special_tokens=True)
+    chunks = []
+    for tid in token_stream:
+        delta = dec.push(tid)
+        assert "�" not in delta, f"Emitted broken UTF-8 mojibake: {delta!r}"
+        chunks.append(delta)
+    chunks.append(dec.flush())
+    streamed_text = "".join(chunks)
+    full_text = tok.decode(token_stream, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+    assert streamed_text == full_text == mixed_sample, f"Mismatch: {streamed_text!r} vs {full_text!r}"
+
+    # Verify turn-level history trimming & single-turn overflow refusal
+    sys_p = "SYS"
+    hist = [
+        {"role": "user", "content": "turn1-" + "A" * 20},
+        {"role": "assistant", "content": "ans1-" + "B" * 20},
+        {"role": "user", "content": "turn2-" + "C" * 20},
+        {"role": "assistant", "content": "ans2-" + "D" * 20},
+    ]
+    # Tight budget that fits system + turn2 + cur_user, forcing drop of turn1 (1 complete pair)
+    ids_keep1, kept1, dropped1, plen1 = build_trimmed_prompt_ids(tok, sys_p, hist, "hi", max_prompt_tokens=150)
+    assert ids_keep1 is not None and dropped1 == 1 and len(kept1) == 2 and plen1 <= 150
+    assert kept1[0]["content"].startswith("turn2-")
+
+    # Extreme case: single current user message alone exceeds max_prompt_tokens -> returns None safely
+    ids_over, kept_over, dropped_over, plen_over = build_trimmed_prompt_ids(
+        tok, sys_p, hist, "X" * 200, max_prompt_tokens=100
+    )
+    assert ids_over is None and kept_over == [] and dropped_over == 2 and plen_over > 100
+
+    # Verify InferenceEngine.generate and SpeculativeDecoder.generate expose on_token parameter defaulting to None
+    from mini_infer.engine import InferenceEngine
+    from mini_infer.speculative.decoder import SpeculativeDecoder
+    assert inspect.signature(InferenceEngine.generate).parameters["on_token"].default is None
+    assert inspect.signature(SpeculativeDecoder.generate).parameters["on_token"].default is None
+    print("  PASS (Chinese+Emoji+Code exact match, zero U+FFFD, turn trim & overflow guard OK)")
+
+
 if __name__ == "__main__":
     test_int8_cpu()
     test_int4_pytorch_cpu()
     test_kv_cache_cpu()
     test_speculative_rejection_cpu()
     test_api_contracts_and_reports_cpu()
-    print("\nAll 5/5 CPU CI unit test groups passed!")
+    test_streaming_decoder_and_history_trim_cpu()
+    print("\nAll 6/6 CPU CI unit test groups passed!")

@@ -7,6 +7,7 @@ v0.2.1 加固内容：
 2. 向量化 Rejection Sampling（rejection_sample_batch）：对 (K+1, V) 批量做 Softmax/Top-p、
    批量生成 K 个均匀随机数并定位首个拒绝点，减少随 K 增长的 CPU-GPU 同步次数。
 """
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -291,6 +292,7 @@ class SpeculativeDecoder:
         ema_decay: float = 0.6,
         up_threshold: float = 0.68,
         down_threshold: float = 0.42,
+        on_token: Callable[[int], None] | None = None,
     ) -> SpeculativeResult:
         # 严格参数边界校验
         if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1 or prompt_ids.shape[1] < 1:
@@ -349,7 +351,10 @@ class SpeculativeDecoder:
             last_token = torch.multinomial(p0, 1, generator=gen).view(1, 1)
         e1.record()
 
-        generated: list[int] = [last_token.item()]
+        first_tok_id = int(last_token.item())
+        generated: list[int] = [first_tok_id]
+        if on_token is not None:
+            on_token(first_tok_id)
         cache_len = prompt_ids.shape[1]
 
         num_rounds = 0
@@ -429,6 +434,8 @@ class SpeculativeDecoder:
             round_tokens = [draft_tokens[i].item() for i in range(n_accepted)] + [next_tok_id]
             for tid in round_tokens:
                 generated.append(tid)
+                if on_token is not None:
+                    on_token(tid)
                 if len(generated) >= max_new_tokens or (eos_token_id is not None and tid == eos_token_id):
                     break
 

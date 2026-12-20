@@ -77,7 +77,7 @@ flowchart LR
 
 ```text
 mini-infer/
-├── .github/workflows/ci.yml        # GitHub Actions 纯 CPU 自动化 CI（语法 + 5 组核心单测）
+├── .github/workflows/ci.yml        # GitHub Actions 纯 CPU 自动化 CI（语法 + 6 组核心单测）
 ├── LICENSE                         # MIT 开源协议
 ├── pyproject.toml                  # 包声明与运行时/绘图可选依赖 (v0.2.2)
 ├── assets/                         # README 主图（300 DPI PNG + 矢量 SVG）
@@ -88,11 +88,13 @@ mini-infer/
 │   ├── loader.py                   # 零 OOM 流式 meta-device 分片量化加载器
 │   ├── engine.py                   # 统一单流引擎（Dynamic/Static/StaticInt8 KV + Chunked Prefill + Compile）
 │   ├── kv_cache.py                 # Int8KVCache 与防脏读预分配 StaticInt8KVCache
+│   ├── chat_utils.py               # 增量 UTF-8/BPE 防乱码流式解码器与整轮历史裁剪
 │   └── speculative/
 │       └── decoder.py              # 投机采样（跨词表对齐 + 向量化 Rejection Sampling + Adaptive + 双端编译）
 ├── bench/                          # Roofline / 量化 / 四域 PPL+KL / 长上下文 / 投机采样 / 3B 分叉诊断基准
 ├── scripts/
-│   ├── demo.py                     # 统一 CLI 推理演示（支持 --adaptive 与 --prefill-chunk-size）
+│   ├── chat.py                     # 交互式多轮终端聊天 CLI（一次预热复用 + 流式输出 + 自动裁剪历史）
+│   ├── demo.py                     # 单次推理命令行演示（支持 --adaptive 与 --prefill-chunk-size）
 │   ├── plot_benchmarks.py          # 直接读取 reports/*.json 复现三联主图（PNG + SVG）
 │   ├── run_all_tests.py            # 一键 GPU 全套 5 组自动化验收测试
 │   ├── download_models.py          # Qwen2.5 模型自动镜像下载
@@ -105,12 +107,16 @@ mini-infer/
 
 ## 从零复现指南
 
+> **运行环境要求**
+> - **GPU 完整体验（推荐）**：Linux / WSL2 Ubuntu + **NVIDIA RTX 30 / 40 / 50 系显卡（Ampere `sm_80+`，≥ 8 GB 显存）**，原生支持 BF16、CUDA TinyGEMM INT4 与 `torch.compile`。按本机 `nvidia-smi` 的 CUDA 版本将下方 `cu128` 替换为 `cu124 / cu126 / cu128` 即可。
+> - **无 GPU / 原生 Windows**：纯 CPU 可直接运行 `python tests/test_cpu_unit.py` 验收核心逻辑；原生 Windows 若遇 Triton 兼容限制可在 `chat.py` 中附加 `--no-compile`（推荐 WSL2 以获得完整编译加速）。
+
 ### 1. 创建全新虚拟环境并安装依赖
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 
-# 按本地 CUDA 驱动安装对应 PyTorch（参考已验证环境：torch==2.11.0+cu128, transformers==5.27.1）
+# 按本地 CUDA 驱动选择 cu124 / cu126 / cu128（参考已验证环境：torch==2.11.0+cu128, transformers==5.27.1）
 pip install --index-url https://download.pytorch.org/whl/cu128 "torch>=2.5.0"
 
 # 安装本项目及全部运行时依赖（如需重绘图表请改用 pip install -e ".[plot]"）
@@ -131,7 +137,17 @@ python scripts/run_all_tests.py           # 完整测试（含 60k 分布 TV 检
 python scripts/run_all_tests.py --fast    # 快速回归（仅需 0.5B）
 ```
 
-### 4. 一键命令行体验（`scripts/demo.py`）
+### 4. 交互式多轮聊天（`scripts/chat.py`，一次预热直接开聊）
+```bash
+# 7B 全 INT4 + 0.5B 自适应投机采样多轮流式对话（模型与编译仅预热一次，支持 /clear 与 /exit）
+python scripts/chat.py     --model models/Qwen2.5-7B-Instruct --quant int4 --quant-lm-head int4     --draft models/Qwen2.5-0.5B-Instruct --draft-quant int4     --adaptive --temperature 0.7 --top-p 0.9
+
+# 单模型模式（如 3B INT4 + Static + Compile）
+python scripts/chat.py --model models/Qwen2.5-3B-Instruct --quant int4 --temperature 0.7
+```
+> 注：Benchmark 报告纯引擎吞吐（`on_token=None` 不引入额外同步与打印开销）；`chat.py` 展示含终端流式输出的端到端体感速度。
+
+### 5. 单次推理演示（`scripts/demo.py`）
 ```bash
 # 7B 全 INT4 + 0.5B 自适应投机采样（峰值 5.03 GiB）
 python scripts/demo.py --model models/Qwen2.5-7B-Instruct --quant int4 --quant-lm-head int4 \

@@ -1,7 +1,9 @@
 """统一推理引擎（v0.2.1）：严格单流边界校验 + 准确 Decode 统计 + Chunked Prefill + StaticInt8KV。"""
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 import torch.nn as nn
 from transformers import DynamicCache, StaticCache
 
@@ -187,6 +189,25 @@ class InferenceEngine:
         dummy = torch.ones((1, prompt_len), dtype=torch.long, device=self.device)
         self.generate(dummy, max_new_tokens=max(decode_steps, 2))
 
+    @staticmethod
+    def _sample_from_logits(
+        logits: torch.Tensor,
+        temperature: float,
+        top_p: float,
+        generator: torch.Generator | None,
+    ) -> torch.Tensor:
+        if temperature == 0.0:
+            return logits.argmax(dim=-1, keepdim=True)
+        probs = F.softmax(logits.float() / temperature, dim=-1)
+        if top_p < 1.0:
+            sorted_probs, sorted_idx = torch.sort(probs, descending=True, dim=-1)
+            cum_probs = torch.cumsum(sorted_probs, dim=-1)
+            remove_mask = (cum_probs - sorted_probs) >= top_p
+            sorted_probs = sorted_probs.masked_fill(remove_mask, 0.0)
+            sorted_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+            probs = torch.zeros_like(probs).scatter(-1, sorted_idx, sorted_probs)
+        return torch.multinomial(probs, 1, generator=generator)
+
     @torch.inference_mode()
     def generate(
         self,
@@ -194,11 +215,19 @@ class InferenceEngine:
         max_new_tokens: int = 128,
         eos_token_id: int | None = None,
         prefill_chunk_size: int | None = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: int | None = None,
+        on_token: Callable[[int], None] | None = None,
     ) -> GenResult:
         if prompt_ids.ndim != 2 or prompt_ids.shape[0] != 1 or prompt_ids.shape[1] < 1:
             raise ValueError(f"当前单流引擎仅支持 batch_size=1 且长度>=1，收到 shape={prompt_ids.shape}")
         if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 1:
             raise ValueError(f"max_new_tokens 必须是 >= 1 的整数，收到 {max_new_tokens!r}")
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or temperature < 0.0:
+            raise ValueError(f"temperature 必须 >= 0.0，收到 {temperature!r}")
+        if isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or not (0.0 < top_p <= 1.0):
+            raise ValueError(f"top_p 必须满足 0 < top_p <= 1.0，收到 {top_p!r}")
         if (
             self.cache_mode in ("static", "static_int8")
             and prompt_ids.shape[1] + max_new_tokens > self.max_cache_len
@@ -207,6 +236,7 @@ class InferenceEngine:
                 f"prompt({prompt_ids.shape[1]}) + gen({max_new_tokens}) 超出 max_cache_len({self.max_cache_len})"
             )
 
+        gen = torch.Generator(device=self.device).manual_seed(seed) if seed is not None else None
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats()
 
@@ -217,10 +247,12 @@ class InferenceEngine:
 
         e0.record()
         logits = self.prefill(prompt_ids, cache, chunk_size=prefill_chunk_size)
-        next_token = logits.argmax(dim=-1, keepdim=True)
+        next_token = self._sample_from_logits(logits, temperature, top_p, gen)
         e1.record()
 
         generated = [next_token]
+        if on_token is not None:
+            on_token(int(next_token.item()))
         cur_pos = prompt_ids.shape[1]
         steps = 0
 
@@ -228,8 +260,10 @@ class InferenceEngine:
             if eos_token_id is not None and next_token.item() == eos_token_id:
                 break
             logits = self.decode_one(next_token, cur_pos, cache)
-            next_token = logits.argmax(dim=-1, keepdim=True)
+            next_token = self._sample_from_logits(logits, temperature, top_p, gen)
             generated.append(next_token)
+            if on_token is not None:
+                on_token(int(next_token.item()))
             cur_pos += 1
             steps += 1
         e2.record()

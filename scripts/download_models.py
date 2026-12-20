@@ -17,7 +17,7 @@ if "HF_ENDPOINT" not in os.environ:
 
 from huggingface_hub import snapshot_download
 
-ROOT = Path.home() / "mini-infer" / "models"
+ROOT = Path(__file__).resolve().parents[1] / "models"
 MODELS = sys.argv[1:] or ["Qwen/Qwen2.5-3B-Instruct", "Qwen/Qwen2.5-7B-Instruct"]
 
 for repo_id in MODELS:

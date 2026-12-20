@@ -34,6 +34,17 @@ def main():
     )
     args = parser.parse_args()
 
+    import torch
+    if not torch.cuda.is_available():
+        print("[错误] 未检测到可用 CUDA GPU。纯 CPU 环境请运行: python tests/test_cpu_unit.py", file=sys.stderr)
+        sys.exit(1)
+    if not Path(args.model).exists():
+        print(f"[错误] 未找到模型目录 {args.model}，请先运行: python scripts/download_models.py Qwen/{Path(args.model).name}", file=sys.stderr)
+        sys.exit(1)
+    if args.draft and not Path(args.draft).exists():
+        print(f"[错误] 未找到草稿模型目录 {args.draft}，请先运行: python scripts/download_models.py Qwen/{Path(args.draft).name}", file=sys.stderr)
+        sys.exit(1)
+
     print(f"Loading target model: {args.model} (quant={args.quant}, lm_head={args.quant_lm_head})...")
     target, tok_t, t_stats = load_model(
         args.model, quant=args.quant, quant_lm_head=args.quant_lm_head, device="cuda"
