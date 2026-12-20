@@ -28,6 +28,7 @@
 
 ```text
 mini-infer/
+├── LICENSE                         # MIT 开源协议
 ├── pyproject.toml                  # 包声明与运行时依赖 (v0.2.2)
 ├── .gitignore                      # 严格排除 .venv/ 与 models/
 ├── mini_infer/
@@ -97,3 +98,9 @@ python scripts/demo.py --model models/Qwen2.5-7B-Instruct --quant int4 --quant-l
 python scripts/demo.py --model models/Qwen2.5-7B-Instruct --quant int4 --quant-lm-head int4 \
     --cache-mode static_int8 --prefill-chunk-size 512
 ```
+
+---
+
+## License
+
+本项目基于 [MIT License](LICENSE) 开源。
