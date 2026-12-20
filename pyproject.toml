@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mini-infer"
-version = "0.2.2"
+version = "0.3.0"
 description = "8GB GPU LLM Inference Optimization Engine (Roofline, Weight-Only INT4 TinyGEMM, Streaming Meta Loader, StaticInt8KV, Adaptive Speculative Decoding)"
 readme = "README.md"
 license = { file = "LICENSE" }

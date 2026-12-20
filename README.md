@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![PyTorch 2.5+](https://img.shields.io/badge/PyTorch-2.5%2B-EE4C2C.svg)](pyproject.toml)
-[![Tag](https://img.shields.io/badge/Baseline-v0.2.2--dense--stable-0F9D8A.svg)](https://github.com/zty-byte/mini-infer/tags)
+[![Release](https://img.shields.io/badge/Release-v0.3.0-0F9D8A.svg)](https://github.com/zty-byte/mini-infer/tags)
 
 [快速开始](#快速开始) · [本地开聊](#4-交互式多轮聊天) · [系统架构](#系统架构) · [实验总报告](reports/benchmark_results.md) · [原始 JSON 数据](reports/) · [核心代码](mini_infer/)
 
@@ -79,7 +79,7 @@ flowchart LR
 mini-infer/
 ├── .github/workflows/ci.yml        # GitHub Actions 纯 CPU 自动化 CI（语法 + 6 组核心单测）
 ├── LICENSE                         # MIT 开源协议
-├── pyproject.toml                  # 包声明与运行时/绘图可选依赖 (v0.2.2)
+├── pyproject.toml                  # 包声明与运行时/绘图可选依赖 (v0.3.0)
 ├── assets/                         # README 主图（300 DPI PNG + 矢量 SVG）
 ├── mini_infer/
 │   ├── quant/
@@ -121,6 +121,12 @@ pip install --index-url https://download.pytorch.org/whl/cu128 "torch>=2.5.0"
 
 # 安装本项目及全部运行时依赖（如需重绘图表请改用 pip install -e ".[plot]"）
 pip install -e .
+```
+
+### 最短体验路径（已装依赖，1 分钟 1 GB 权重开聊）
+```bash
+python scripts/download_models.py Qwen/Qwen2.5-0.5B-Instruct
+python scripts/chat.py --model models/Qwen2.5-0.5B-Instruct --no-compile
 ```
 
 ### 2. 无 GPU 快速验收（CI 同款纯 CPU 单测）与图表复现

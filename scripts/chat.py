@@ -102,7 +102,13 @@ def main() -> None:
         print(f"正在预热{'编译' if use_compile else 'Eager'}投机图 (levels={levels})，请稍候...", flush=True)
         spec_decoder.warmup(prompt_len=16, gamma=args.gamma, gamma_levels=levels)
         safety_margin = max(levels) + 1  # 与 SpeculativeDecoder.generate 内部容量校验严格对齐
-        mode_desc = f"INT4 TinyGEMM | {'Adaptive ' if args.adaptive else f'Fixed K={args.gamma} '}Speculative ({draft_path.name})"
+        t_quant_label = "INT4 TinyGEMM" if args.quant == "int4" else args.quant.upper()
+        d_quant_label = args.draft_quant.upper()
+        spec_label = "Adaptive" if args.adaptive else f"Fixed K={args.gamma}"
+        mode_desc = (
+            f"{t_quant_label} | {spec_label} Speculative "
+            f"({draft_path.name} {d_quant_label}, compile={use_compile})"
+        )
     else:
         cmode = args.cache_mode
         compile_dec = use_compile and (cmode == "static")
@@ -130,7 +136,7 @@ def main() -> None:
     history: list[dict[str, str]] = []
 
     print("\n" + "=" * 68)
-    print(f"Mini-Infer v0.2.2 | {target_path.name}")
+    print(f"Mini-Infer v0.3.0 | {target_path.name}")
     print(f"{mode_desc}")
     print(f"{gpu_name} ({gpu_vram_gb:.1f} GiB) | Max Context {args.max_cache_len} | Temp={args.temperature}")
     print("命令: /clear 清空历史 | /exit 退出 | Ctrl+C 结束")
