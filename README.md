@@ -1,7 +1,7 @@
 # Mini-Infer
 
 **A lightweight LLM inference engine for memory-constrained consumer GPUs.**
-面向低显存消费级 GPU（**8 GB VRAM + 7.4 GiB WSL2 RAM**）的轻量级大模型推理引擎，基于纯 PyTorch 实现流式量化加载、INT4 片上融合计算、长上下文 KV Cache 优化与自适应投机采样——将原本无法加载的 14.2 GiB `Qwen2.5-7B` 跑出 **148.9 tok/s** 峰值并稳定支持 **16K 上下文**。
+面向低显存消费级 GPU（**8 GB VRAM + 7.4 GiB WSL2 RAM**）的轻量级大模型推理引擎，基于纯 PyTorch 实现流式量化加载、INT4 片上融合计算、长上下文 KV Cache 优化与自适应投机采样——将原本无法加载的 14.2 GiB `Qwen2.5-7B` 跑出 **148.9 tok/s** 峰值并稳定支持 **16K 上下文**，开箱即可本地多轮流式对话。
 
 [![CI](https://github.com/zty-byte/mini-infer/actions/workflows/ci.yml/badge.svg)](https://github.com/zty-byte/mini-infer/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -9,7 +9,7 @@
 [![PyTorch 2.5+](https://img.shields.io/badge/PyTorch-2.5%2B-EE4C2C.svg)](pyproject.toml)
 [![Tag](https://img.shields.io/badge/Baseline-v0.2.2--dense--stable-0F9D8A.svg)](https://github.com/zty-byte/mini-infer/tags)
 
-[快速开始](#从零复现指南) · [系统架构](#系统架构) · [实验总报告](reports/benchmark_results.md) · [原始 JSON 数据](reports/) · [核心代码](mini_infer/)
+[快速开始](#快速开始) · [本地开聊](#4-交互式多轮聊天) · [系统架构](#系统架构) · [实验总报告](reports/benchmark_results.md) · [原始 JSON 数据](reports/) · [核心代码](mini_infer/)
 
 | 0.5B Decode | 7B Decode (Peak) | 7B Long Context | Hardware Budget |
 | :---: | :---: | :---: | :---: |
@@ -105,9 +105,9 @@ mini-infer/
 
 ---
 
-## 从零复现指南
+## 快速开始
 
-> **运行环境要求**
+> **开箱即用与环境要求**
 > - **GPU 完整体验（推荐）**：Linux / WSL2 Ubuntu + **NVIDIA RTX 30 / 40 / 50 系显卡（Ampere `sm_80+`，≥ 8 GB 显存）**，原生支持 BF16、CUDA TinyGEMM INT4 与 `torch.compile`。按本机 `nvidia-smi` 的 CUDA 版本将下方 `cu128` 替换为 `cu124 / cu126 / cu128` 即可。
 > - **无 GPU / 原生 Windows**：纯 CPU 可直接运行 `python tests/test_cpu_unit.py` 验收核心逻辑；原生 Windows 若遇 Triton 兼容限制可在 `chat.py` 中附加 `--no-compile`（推荐 WSL2 以获得完整编译加速）。
 
@@ -137,7 +137,7 @@ python scripts/run_all_tests.py           # 完整测试（含 60k 分布 TV 检
 python scripts/run_all_tests.py --fast    # 快速回归（仅需 0.5B）
 ```
 
-### 4. 交互式多轮聊天（`scripts/chat.py`，一次预热直接开聊）
+### 4. 交互式多轮聊天
 ```bash
 # 7B 全 INT4 + 0.5B 自适应投机采样多轮流式对话（模型与编译仅预热一次，支持 /clear 与 /exit）
 python scripts/chat.py \
