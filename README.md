@@ -125,7 +125,7 @@ pip install -e .
 
 ### 2. 无 GPU 快速验收（CI 同款纯 CPU 单测）与图表复现
 ```bash
-python tests/test_cpu_unit.py        # ~2 秒，无需 GPU 与权重，验证量化/缓存防脏读/60k TV/21 组多步拒绝分支
+python tests/test_cpu_unit.py        # ~2 秒，无需 GPU 与权重，6 组单测覆盖量化/缓存防脏读/60k TV/多步拒绝/流式裁剪
 python scripts/plot_benchmarks.py    # 直接从 reports/*.json 重新生成 assets/hero_benchmarks.{png,svg}
 ```
 
@@ -140,7 +140,10 @@ python scripts/run_all_tests.py --fast    # 快速回归（仅需 0.5B）
 ### 4. 交互式多轮聊天（`scripts/chat.py`，一次预热直接开聊）
 ```bash
 # 7B 全 INT4 + 0.5B 自适应投机采样多轮流式对话（模型与编译仅预热一次，支持 /clear 与 /exit）
-python scripts/chat.py     --model models/Qwen2.5-7B-Instruct --quant int4 --quant-lm-head int4     --draft models/Qwen2.5-0.5B-Instruct --draft-quant int4     --adaptive --temperature 0.7 --top-p 0.9
+python scripts/chat.py \
+    --model models/Qwen2.5-7B-Instruct --quant int4 --quant-lm-head int4 \
+    --draft models/Qwen2.5-0.5B-Instruct --draft-quant int4 \
+    --adaptive --temperature 0.7 --top-p 0.9
 
 # 单模型模式（如 3B INT4 + Static + Compile）
 python scripts/chat.py --model models/Qwen2.5-3B-Instruct --quant int4 --temperature 0.7
