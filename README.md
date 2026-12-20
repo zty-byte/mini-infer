@@ -1,4 +1,4 @@
-# Mini-Infer v0.2.1 · 8 GB 消费级显卡 LLM 推理系统优化引擎
+# Mini-Infer v0.2.2 (`v0.2.2-dense-stable`) · 8 GB 消费级显卡 LLM 推理系统优化引擎
 
 在单张 **8 GB 显存（RTX 5060 Laptop）+ 7.4 GiB WSL2 内存** 的受限笔记本上，纯用 PyTorch 构建面向开源标准架构（**Qwen2.5 0.5B / 3B / 7B**）的端到端 LLM 推理优化引擎：
 
@@ -28,7 +28,7 @@
 
 ```text
 mini-infer/
-├── pyproject.toml                  # 包声明与运行时依赖 (v0.2.1)
+├── pyproject.toml                  # 包声明与运行时依赖 (v0.2.2)
 ├── .gitignore                      # 严格排除 .venv/ 与 models/
 ├── mini_infer/
 │   ├── quant/

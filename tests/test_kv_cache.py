@@ -45,6 +45,12 @@ def test_static_int8_kv_boundaries():
         lambda: layer.update(k_b, v_b, {"cache_position": torch.tensor([2])}),
         "reset 后跳格写 pos=2 必须报错防脏读",
     )
+    # Transformers 5.x 嵌套 kwargs={"cache_position": ...} 形式也必须拦截
+    _assert_raises(
+        ValueError,
+        lambda: layer.update(k_b, v_b, kwargs={"cache_position": torch.tensor([2])}),
+        "嵌套 kwargs 跳格写 pos=2 必须报错",
+    )
     # 负数位置
     _assert_raises(
         ValueError,
@@ -123,9 +129,63 @@ def test_static_int8_kv_in_place_and_chunked():
     logits_chunk = eng_bf16.prefill(long_ids, eng_bf16.new_cache(), chunk_size=64)
     assert logits_full.argmax().item() == logits_chunk.argmax().item()
     print(f"  32步零重分配=OK | 回滚 diff={diff:.6f} | Chunked Prefill top1_same=True")
+    del model
+    torch.cuda.empty_cache()
     print("  ✅ Test 2 通过！\n")
+
+
+@torch.inference_mode()
+def test_static_int8_kv_real_model_call_chain():
+    print("[Test 3] 真实 Qwen2.5-0.5B INT4 模型调用链 cache_position 严格拦截（pos=6, pos=-1 vs pos=3）...")
+    model, tok, _ = load_model(MODEL_05B, quant="int4", device="cuda")
+    eng = InferenceEngine(model, cache_mode="static_int8", max_cache_len=64)
+    ids3 = tok("Hello world test", return_tensors="pt").input_ids.to("cuda")[:, :3]
+    assert ids3.shape == (1, 3)
+
+    c = eng.new_cache()
+    logits0 = eng.prefill(ids3, c)
+    assert get_cache_seq_len(c) == 3
+    next_tok = logits0.argmax(dim=-1, keepdim=True)
+
+    # 1. 直接调用 Qwen2 model（触发 Transformers 5.x 嵌套 kwargs 传参）也必须拦截非法位置
+    _assert_raises(
+        ValueError,
+        lambda: model(
+            input_ids=next_tok,
+            cache_position=torch.tensor([6], dtype=torch.long, device="cuda"),
+            cache=c,
+            use_cache=True,
+        ),
+        "真实模型调用链 pos=6 跳写必须报错",
+    )
+    assert get_cache_seq_len(c) == 3
+    _assert_raises(
+        ValueError,
+        lambda: model(
+            input_ids=next_tok,
+            cache_position=torch.tensor([-1], dtype=torch.long, device="cuda"),
+            cache=c,
+            use_cache=True,
+        ),
+        "真实模型调用链 pos=-1 负数位置必须报错",
+    )
+    assert get_cache_seq_len(c) == 3
+
+    # 2. 通过引擎 decode_one 入口拦截（纯 Python 校验，零 GPU 同步）
+    _assert_raises(ValueError, lambda: eng.decode_one(next_tok, 6, c), "engine decode_one pos=6 必须报错")
+    _assert_raises(ValueError, lambda: eng.decode_one(next_tok, -1, c), "engine decode_one pos=-1 必须报错")
+    assert get_cache_seq_len(c) == 3
+
+    # 3. 合法连续位置 pos=3 正常推进至长度 4
+    logits1 = eng.decode_one(next_tok, 3, c)
+    assert logits1.shape[0] == 1 and get_cache_seq_len(c) == 4
+    del model
+    torch.cuda.empty_cache()
+    print("  真实模型调用链 pos=6 / pos=-1 均被拦截 | pos=3 正常推进至 len=4")
+    print("  ✅ Test 3 通过！\n")
 
 
 if __name__ == "__main__":
     test_static_int8_kv_boundaries()
     test_static_int8_kv_in_place_and_chunked()
+    test_static_int8_kv_real_model_call_chain()

@@ -77,6 +77,8 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--out-json", type=str, default=None)
     args = parser.parse_args()
+    if args.gen_len < 2:
+        parser.error("--gen-len must be >= 2 for decode throughput benchmarking")
 
     draft_name = Path(args.draft).name
     target_name = Path(args.target).name

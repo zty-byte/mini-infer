@@ -1,9 +1,11 @@
-"""Stage 2.3 / Stage 4 (v0.2.1): Per-Token-Head 对称 INT8 KV Cache。
+"""Stage 2.3 / Stage 4 (v0.2.2): Per-Token-Head 对称 INT8 KV Cache。
 
-v0.2.1 边界加固（StaticInt8KVLayer）：
-- 严格禁止不连续/跳格/负数 cache_position 写入，彻底杜绝跨请求读取上一轮残留脏数据；
-- 校验 batch_size / num_kv_heads / head_dim 与初始化形状一致；
-- 校验 crop(-n) 回退步数不得超过当前有效长度 self.seq_len。
+v0.2.2 边界与性能加固（StaticInt8KVCache / StaticInt8KVLayer）：
+- 完整兼容 Transformers 5.x 嵌套 kwargs 传参（cache.update(..., kwargs=kwargs)），
+  使真实模型调用链中的非法 cache_position 同样被严格拦截；
+- 在 StaticInt8KVCache.update() 第 0 层完成一次 cache_position 校验并在同一步前向的
+  第 1..L-1 层复用校验结果（纯 Python 整数核验各层 seq_len），避免每层重复触发 CPU-GPU 同步；
+- 校验 batch_size / num_kv_heads / head_dim 一致性及 crop(-n) 回退不越界。
 """
 import torch
 from transformers.cache_utils import Cache, DynamicLayer
@@ -14,6 +16,44 @@ def _quant_int8_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     scale = (x_f.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-8)
     q = (x_f / scale).round().clamp(-127, 127).to(torch.int8)
     return q, scale.to(x.dtype)
+
+
+def _extract_cache_position(args: tuple, kwargs: dict) -> torch.Tensor | None:
+    """兼容直接关键字、Transformers 5.x 嵌套 kwargs=dict、cache_kwargs=dict 及位置 dict 传参。"""
+    cp = kwargs.get("cache_position", None)
+    if cp is not None:
+        return cp
+    nested = kwargs.get("kwargs", None)
+    if isinstance(nested, dict) and nested.get("cache_position", None) is not None:
+        return nested["cache_position"]
+    ck = kwargs.get("cache_kwargs", None)
+    if isinstance(ck, dict) and ck.get("cache_position", None) is not None:
+        return ck["cache_position"]
+    if args and isinstance(args[0], dict):
+        return args[0].get("cache_position", None)
+    return None
+
+
+def _validate_cache_position(cache_position: torch.Tensor, n_new: int, expected_seq_len: int) -> int:
+    if not isinstance(cache_position, torch.Tensor):
+        raise TypeError(f"cache_position 必须是 torch.Tensor，收到 {type(cache_position).__name__}")
+    if cache_position.ndim != 1 or cache_position.numel() != n_new:
+        raise ValueError(
+            f"cache_position 必须为长度 {n_new} 的 1D 张量，收到 shape={cache_position.shape}"
+        )
+    start = int(cache_position[0].item())
+    if start < 0:
+        raise ValueError(f"cache_position 不能包含负数: start={start}")
+    if n_new > 1:
+        expected = torch.arange(start, start + n_new, dtype=cache_position.dtype, device=cache_position.device)
+        if not torch.equal(cache_position, expected):
+            raise ValueError(f"StaticInt8KVLayer 仅支持连续 cache_position，收到 {cache_position.tolist()}")
+    if start != expected_seq_len:
+        raise ValueError(
+            f"StaticInt8KVLayer 要求严格连续追加以防止读取残留脏数据: "
+            f"期望起始位置 {expected_seq_len}，收到 {start}"
+        )
+    return start
 
 
 class Int8KVLayer(DynamicLayer):
@@ -124,7 +164,12 @@ class StaticInt8KVLayer(DynamicLayer):
         self.is_initialized = True
 
     def update(
-        self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
+        self,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        *args,
+        _validated_start: int | None = None,
+        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if key_states.ndim != 4 or value_states.shape != key_states.shape:
             raise ValueError(
@@ -145,30 +190,19 @@ class StaticInt8KVLayer(DynamicLayer):
                 )
 
         n_new = key_states.shape[-2]
-        cache_position = kwargs.get("cache_position", None)
-        if cache_position is None and args and isinstance(args[0], dict):
-            cache_position = args[0].get("cache_position", None)
-
-        if cache_position is not None:
-            if cache_position.ndim != 1 or cache_position.numel() != n_new:
+        if _validated_start is not None:
+            if _validated_start != self.seq_len:
                 raise ValueError(
-                    f"cache_position 必须为长度 {n_new} 的 1D 张量，收到 shape={cache_position.shape}"
+                    f"StaticInt8KVLayer 期望起始位置 {self.seq_len}，收到 {_validated_start}"
                 )
-            start = int(cache_position[0].item())
-            if start < 0:
-                raise ValueError(f"cache_position 不能包含负数: start={start}")
-            expected = torch.arange(start, start + n_new, dtype=cache_position.dtype, device=cache_position.device)
-            if not torch.equal(cache_position, expected):
-                raise ValueError(f"StaticInt8KVLayer 仅支持连续 cache_position，收到 {cache_position.tolist()}")
-            if start != self.seq_len:
-                raise ValueError(
-                    f"StaticInt8KVLayer 要求严格连续追加以防止读取残留脏数据: "
-                    f"期望起始位置 {self.seq_len}，收到 {start}"
-                )
-            end = start + n_new
+            start = _validated_start
         else:
-            start = self.seq_len
-            end = start + n_new
+            cache_position = _extract_cache_position(args, kwargs)
+            if cache_position is not None:
+                start = _validate_cache_position(cache_position, n_new, self.seq_len)
+            else:
+                start = self.seq_len
+        end = start + n_new
 
         if end > self.max_cache_len:
             raise ValueError(
@@ -209,10 +243,44 @@ class StaticInt8KVLayer(DynamicLayer):
 
 
 class StaticInt8KVCache(Cache):
-    """预分配原地写入版全模型 INT8 KV Cache（严格连续追加 + O(1) 回滚）。"""
+    """预分配原地写入版全模型 INT8 KV Cache（跨调用链连续校验 + 每步仅 0 层校验 + O(1) 回滚）。"""
 
     def __init__(self, num_hidden_layers: int, max_cache_len: int):
         self.max_cache_len = max_cache_len
+        self._step_pos_ref: tuple[torch.Tensor, int, int] | None = None
         super().__init__(
             layers=[StaticInt8KVLayer(max_cache_len=max_cache_len) for _ in range(num_hidden_layers)]
         )
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, *args, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        layer = self.layers[layer_idx]
+        cache_position = _extract_cache_position(args, kwargs)
+        if cache_position is not None:
+            n_new = key_states.shape[-2]
+            expected_seq_len = layer.get_seq_length()
+            if (
+                layer_idx > 0
+                and self._step_pos_ref is not None
+                and self._step_pos_ref[0] is cache_position
+                and self._step_pos_ref[1] == expected_seq_len
+                and self._step_pos_ref[2] == n_new
+            ):
+                start = self._step_pos_ref[1]
+            else:
+                start = _validate_cache_position(cache_position, n_new, expected_seq_len)
+                if layer_idx == 0:
+                    self._step_pos_ref = (cache_position, start, n_new)
+            return layer.update(key_states, value_states, *args, _validated_start=start, **kwargs)
+
+        self._step_pos_ref = None
+        return layer.update(key_states, value_states, *args, **kwargs)
+
+    def crop(self, max_length: int) -> None:
+        self._step_pos_ref = None
+        super().crop(max_length)
+
+    def reset(self) -> None:
+        self._step_pos_ref = None
+        super().reset()

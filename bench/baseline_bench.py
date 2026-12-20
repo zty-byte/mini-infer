@@ -52,6 +52,8 @@ def get_kv_cache_bytes(past_kv) -> int:
 @torch.inference_mode()
 def run_once(model, prompt_ids: torch.Tensor, gen_len: int):
     """手动 Prefill + Decode 贪心生成，拆开测量 TTFT 与 TPOT。"""
+    if gen_len < 2:
+        raise ValueError(f"Baseline decode benchmark requires gen_len >= 2, got {gen_len}")
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
 
@@ -107,6 +109,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
+    if args.gen_len < 2:
+        parser.error("--gen-len must be >= 2 for decode throughput benchmarking")
 
     gpu_name = torch.cuda.get_device_name(0)
     gpu_bw_gbps = measure_gpu_bandwidth_gbps()

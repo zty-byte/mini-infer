@@ -34,6 +34,19 @@ def test_tied_lm_head_honesty():
         lambda: load_model(MODEL_05B, quant="int4", quant_lm_head="int4", device="cuda"),
         "共享词表模型静默忽略 quant_lm_head 必须报错",
     )
+    # 兼容旧 6 位置参数顺序：(path, quant, gs, backend, quant_lm_head, device)
+    # "cuda" 必须绑定到 device 而不是 untie_lm_head，因而依然触发共享词表保护！
+    _assert_raises(
+        ValueError,
+        lambda: load_model(MODEL_05B, "int4", 128, "tinygemm", "int4", "cuda"),
+        "旧位置参数顺序不得绕过共享词表保护",
+    )
+    # 非 bool 的 untie_lm_head 必须报 TypeError
+    _assert_raises(
+        TypeError,
+        lambda: load_model(MODEL_05B, quant="int4", quant_lm_head="int4", untie_lm_head="cuda"),
+        "非 bool untie_lm_head 必须报 TypeError",
+    )
 
     # 默认 quant_lm_head=None：保持共享 BF16
     m_tied, _, st_tied = load_model(MODEL_05B, quant="int4", quant_lm_head=None, device="cuda")
@@ -49,9 +62,17 @@ def test_tied_lm_head_honesty():
         MODEL_05B, quant="int4", quant_lm_head="int4", untie_lm_head=True, device="cuda"
     )
     assert st_untied.is_weight_tied is False
+    assert m_untied.config.tie_word_embeddings is False
     assert st_untied.requested_lm_head_quant == "int4"
     assert st_untied.effective_lm_head_quant == "int4"
     assert isinstance(m_untied.lm_head, Int4QuantLinear)
+    # 验证 bench_one_config 拒绝 gen_len=1（避免 float / NoneType）
+    from bench.quant_bench import bench_one_config
+    _assert_raises(
+        ValueError,
+        lambda: bench_one_config(MODEL_05B, "test", "int4", "tinygemm", None, "dynamic", False, 16, 1, 1, 300.0),
+        "bench_one_config 必须拒绝 gen_len=1",
+    )
     print(f"  tied VRAM={st_tied.weight_mib:.1f} MiB vs untied INT4 head VRAM={st_untied.weight_mib:.1f} MiB")
     del m_untied
     torch.cuda.empty_cache()

@@ -1,4 +1,4 @@
-# Mini-Infer v0.2.1 实验总报告 · 8 GB 显卡上的 Qwen2.5 推理系统优化
+# Mini-Infer v0.2.2 (`v0.2.2-dense-stable`) 实验总报告 · 8 GB 显卡上的 Qwen2.5 推理系统优化
 
 > **硬件与已验证参考环境**
 > - **GPU**：NVIDIA GeForce RTX 5060 Laptop GPU（Blackwell `sm_120`，8,151 MiB 显存，理论纸面带宽 **384.0 GB/s** [128-bit 24 Gbps GDDR7]，PyTorch `dst.copy_(src)` 实测可及拷贝上限 **317~323 GB/s**）
@@ -142,8 +142,9 @@
 
 | 对比路径 | `code_python` | `tech_explain` | `structured_summary` | 结论 |
 |---|---:|---:|---:|---|
-| **`Eager Static (M=1)` vs `Spec Eager (M=6)`** | **128/128** | **128/128** | **128/128** | **384/384 全一致！彻底排除回滚与 Eager 宽度 Bug** |
-| `Eager Static (M=1)` vs `Compiled Static (M=1)` | 57/128 | 49/128 | 128/128 | **前两处分叉源自 `Compiled M=1` 基线自身** |
-| `Eager Static (M=1)` vs `Spec Compiled (M=6)` | **128/128** | 94/128 | 37/128 | 第 3 处分叉源自 `Spec Compiled` 融合核 |
+| **`Eager Static (M=1)` vs `Spec Eager (M=6)`** | **128/128** | **128/128** | **128/128** | **384/384 全一致！排除当前样本上的回滚逻辑 Bug** |
+| `Eager Dynamic (M=1)` vs `Eager Static (M=1)` | 57/128 | 94/128 | 128/128 | 非编译路径下，仅切换缓存模式亦在 2 项任务上分叉 |
+| `Eager Static (M=1)` vs `Compiled Static (M=1)` | 57/128 | 49/128 | 128/128 | `Compiled M=1` 相对 `Eager Static` 在 2 项任务上分叉 |
+| `Eager Static (M=1)` vs `Spec Compiled (M=6)` | **128/128** | 94/128 | 37/128 | `Spec Compiled` 相对 `Eager Static` 在 2 项任务上分叉 |
 
-- 精确检查三处分叉位的 Top-2 Logits：`code_python` pos 57 为 `' value' (33.000) == ' integer' (33.000)`；`structured_summary` pos 37 为 `' maintain' (22.375) == ' preserve' (22.375)`；`tech_explain` pos 49 为 `'chunk' (22.875)` vs `'batch' (22.750)`（仅差 1 个 BF16 ULP）。**因此三处分叉 100% 源自 TorchInductor 编译算子融合在 BF16 极端打平点上的浮点归约序差异，与投机采样回滚逻辑无关。**
+- 精确检查三处首次分叉位的 Top-2 Logits：`code_python` pos 57 为 `' value' (33.000) == ' integer' (33.000)`；`structured_summary` pos 37 为 `' maintain' (22.375) == ' preserve' (22.375)`；`tech_explain` pos 49 为 `'chunk' (22.875)` vs `'batch' (22.750)`（仅差 1 个 BF16 ULP）。**在当前三个测试样本中，`Eager Static (M=1)` 与 `Spec Eager (M=6)` 实现了 384/384 token 完全一致；编译路径及缓存模式变化均可能引起有限精度下的序列分叉，分叉位置存在 Top-2 logits 打平或仅差 1 个 BF16 ULP 的现象。现有实验支持数值敏感性解释，具体算子级归因留待后续底层 Profiling 进一步验证。**

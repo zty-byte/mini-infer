@@ -110,6 +110,8 @@ def bench_one_config(
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
 
+    if gen_len < 2:
+        raise ValueError(f"Decode benchmark requires gen_len >= 2, got {gen_len}")
     model, tokenizer, load_stats = load_model(
         model_path,
         quant=quant,
@@ -192,6 +194,8 @@ def main():
     parser.add_argument("--quant-lm-head", type=str, default=None, choices=[None, "int8", "int4"])
     parser.add_argument("--out-json", type=str, default=None)
     args = parser.parse_args()
+    if args.gen_len < 2:
+        parser.error("--gen-len must be >= 2 for decode throughput benchmarking")
 
     gpu_bw = measure_gpu_bw_gbps()
     model_name = Path(args.model).name

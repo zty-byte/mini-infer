@@ -131,6 +131,12 @@ class InferenceEngine:
             raise ValueError(f"chunk_size 必须为正整数或 None，收到 {chunk_size!r}")
 
         seq_len = prompt_ids.shape[1]
+        if self.cache_mode == "static_int8":
+            cur_len = get_cache_seq_len(cache)
+            if cur_len != 0:
+                raise ValueError(
+                    f"static_int8 prefill 要求空缓存 (seq_len=0)，当前 seq_len={cur_len}"
+                )
         if chunk_size is not None and seq_len > chunk_size:
             last_hidden = None
             for start in range(0, seq_len, chunk_size):
@@ -165,6 +171,11 @@ class InferenceEngine:
             logits = self._decode_step_fn(token_id, cache_pos, cache)
             return logits.clone() if self.compile_decode else logits
         if self.cache_mode == "static_int8":
+            expected = get_cache_seq_len(cache)
+            if isinstance(pos, bool) or not isinstance(pos, int) or pos != expected:
+                raise ValueError(
+                    f"static_int8 decode_one 要求连续位置 {expected}，收到 pos={pos!r}"
+                )
             cache_pos = torch.tensor([pos], dtype=torch.long, device=self.device)
             out = self.model(input_ids=token_id, cache_position=cache_pos, cache=cache, use_cache=True)
             return out.logits[:, -1, :]

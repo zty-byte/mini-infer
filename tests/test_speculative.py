@@ -64,6 +64,41 @@ def test_vectorized_rejection_sampling_distribution_proof():
     print(f"  理论接受率={expected_acc:.4f} vs 实测={emp_acc:.4f} | TV距离={tv_dist:.5f} | 最大误差={max_err:.5f}")
     assert abs(emp_acc - expected_acc) < 0.01
     assert tv_dist < 0.01 and max_err < 0.01
+
+    # 多步确定性拒绝分支测试：覆盖 K in (2, 3, 5, 7) 的全部首拒位置 + 全接受分支（共 21 个用例）
+    det_gen = torch.Generator(device="cpu").manual_seed(12345)
+    V = 8
+    total_cases = 0
+    for K in (2, 3, 5, 7):
+        for rej_idx in range(K + 1):
+            draft_ids = torch.zeros(K, dtype=torch.long)
+            q_2d_k = torch.zeros((K, V), dtype=torch.float32)
+            p_2d_k = torch.zeros((K + 1, V), dtype=torch.float32)
+            for i in range(K):
+                if i < rej_idx:
+                    # 必然接受：q(1)=1, p(1)=1 -> u * 1 <= 1 恒成立
+                    draft_ids[i] = 1
+                    q_2d_k[i, 1] = 1.0
+                    p_2d_k[i, 1] = 1.0
+                else:
+                    # 必然拒绝：q(2)=1, p(5)=1, p(2)=0 -> 残差全部落在 token 5
+                    draft_ids[i] = 2
+                    q_2d_k[i, 2] = 1.0
+                    p_2d_k[i, 5] = 1.0
+            # bonus 位置全概率落在 token 7
+            p_2d_k[K, 7] = 1.0
+
+            n_acc, next_tok = rejection_sample_batch(draft_ids, q_2d_k, p_2d_k, generator=det_gen)
+            if rej_idx < K:
+                assert n_acc == rej_idx and next_tok == 5, (
+                    f"K={K}, rej_idx={rej_idx}: got n_acc={n_acc}, next_tok={next_tok}"
+                )
+            else:
+                assert n_acc == K and next_tok == 7, (
+                    f"K={K}, all-accept: got n_acc={n_acc}, next_tok={next_tok}"
+                )
+            total_cases += 1
+    print(f"  多步确定性拒绝/全接受分支全覆盖: {total_cases}/21 用例通过 (K=2,3,5,7)")
     print("  ✅ Test 1 通过！\n")
 
 

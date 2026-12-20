@@ -4,8 +4,8 @@ v0.2.1 加固内容：
 1. 严格参数边界校验：max_new_tokens >= 1、batch_size == 1、temperature >= 0、0 < top_p <= 1、
    gamma_levels 非空正整数；当 decode_tokens == 0（如 max_new_tokens=1 或首词 EOS）时
    tpot_ms / decode_tps 返回 None，杜绝 20 万 tok/s 失真统计；
-2. 向量化 Rejection Sampling（rejection_sample_batch）：对 (K+1, V) 一次性批量做 Softmax/Top-p、
-   一次性 GPU 生成 K 个均匀随机数、单次 nonzero 定位首个拒绝点，大幅减少逐 token CPU-GPU 同步。
+2. 向量化 Rejection Sampling（rejection_sample_batch）：对 (K+1, V) 批量做 Softmax/Top-p、
+   批量生成 K 个均匀随机数并定位首个拒绝点，减少随 K 增长的 CPU-GPU 同步次数。
 """
 from dataclasses import dataclass
 
@@ -68,7 +68,7 @@ def rejection_sample_batch(
     device = target_probs_2d.device
     row_idx = torch.arange(k, device=device)
 
-    # GPU 端一次性批量取值与判定，仅产生 1 次 CPU-GPU 同步！
+    # 将逐候选 token 的拒绝判定向量化，减少随 K 增长的 CPU-GPU 同步次数
     p_x = target_probs_2d[row_idx, draft_ids_1d]
     q_x = draft_probs_2d[row_idx, draft_ids_1d]
     u = torch.rand(k, device=device, generator=generator)

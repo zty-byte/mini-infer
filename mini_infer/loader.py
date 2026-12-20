@@ -96,15 +96,18 @@ def load_model(
     group_size: int = 128,
     int4_backend: str = "tinygemm",
     quant_lm_head: str | None = None,
-    untie_lm_head: bool = False,
     device: str = "cuda",
     dtype: torch.dtype = torch.bfloat16,
+    *,
+    untie_lm_head: bool = False,
 ) -> tuple[nn.Module, AutoTokenizer, LoadStats]:
     """流式加载并按需即时量化 Qwen2.5 模型，保证汇报配置与实际生效配置严格一致。"""
     if quant not in ("bf16", "int8", "int4"):
         raise ValueError(f"不支持的 quant 模式: {quant!r}")
     if quant_lm_head not in (None, "int8", "int4"):
         raise ValueError(f"不支持的 quant_lm_head 模式: {quant_lm_head!r}")
+    if not isinstance(untie_lm_head, bool):
+        raise TypeError(f"untie_lm_head 必须是 bool，收到 {type(untie_lm_head).__name__}: {untie_lm_head!r}")
 
     t0 = time.perf_counter()
     model_dir = Path(model_path)
@@ -191,6 +194,7 @@ def load_model(
             num_quant_layers += 1
             is_weight_tied = False
             effective_lm_head_quant = quant_lm_head
+            model.config.tie_word_embeddings = False
 
     _materialize_rotary_emb(model, config, dev)
 

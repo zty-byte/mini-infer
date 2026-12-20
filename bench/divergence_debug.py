@@ -1,6 +1,6 @@
 """3B-INT4 分叉根因隔离诊断脚本（bench/divergence_debug.py）。
 
-隔离比较以下 4 条前向路径在相同 Prompt 下的首次分叉位置、Top-5 Logits 与逐层数值误差：
+隔离比较以下 5 条前向路径在相同 Prompt 下的首次分叉位置与 Eager Static 重放 Top-5 Logits：
   A. Eager Dynamic (M=1)
   B. Eager Static (M=1)
   C. Compiled Static (M=1)   <-- spec_bench.py 中 ref_tokens 的来源！
